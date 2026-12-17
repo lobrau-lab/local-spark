@@ -840,7 +840,7 @@ async fn main() -> Result<()> {
     let cancel = Arc::new(AtomicBool::new(false));
     let mut session = agent.start(&goal, cancel).await?;
 
-    match session.run_until_yield(5).await? {
+    match session.run_until_yield(10).await? {
         AgentOutcome::NeedsClarification(q) => {
             println!("[Clarification]: {q}");
         }
