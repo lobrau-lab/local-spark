@@ -1,0 +1,24 @@
+[package]
+name = "local-spark-agent"
+version = "0.4.0"
+edition = "2021"
+
+[dependencies]
+tokio = { version = "1.38", features = ["full"] }
+async-trait = "0.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1.0"
+libc = "0.2"
+llama-cpp-2 = { version = "=0.1.161", optional = true }
+encoding_rs = { version = "0.8", optional = true }
+
+[features]
+default = []
+llama-cpp = ["dep:llama-cpp-2", "dep:encoding_rs"]
+cuda = ["llama-cpp", "llama-cpp-2/cuda"]
+metal = ["llama-cpp", "llama-cpp-2/metal"]
+vulkan = ["llama-cpp", "llama-cpp-2/vulkan"]
+
+[dev-dependencies]
+tempfile = "3.10"
