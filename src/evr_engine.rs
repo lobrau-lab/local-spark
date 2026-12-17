@@ -1,0 +1,275 @@
+use crate::{GenerationResult, InferenceEngine, SamplingConfig, StopReason};
+use anyhow::{anyhow, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Configuration for routing all inference and telemetry through EVR-Universe (`evrd`).
+#[derive(Debug, Clone)]
+pub struct EvrUniversalConfig {
+    pub base_url: String,
+    pub model: String,
+    pub auth_token: Option<String>,
+    pub agent_name: String,
+    pub session_id: String,
+    pub task_id: String,
+    pub trace_id: String,
+    pub n_ctx: usize,
+    pub max_tokens: usize,
+    pub timeout_secs: u64,
+}
+
+impl Default for EvrUniversalConfig {
+    fn default() -> Self {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        Self {
+            base_url: std::env::var("EVR_BASE_URL")
+                .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string()),
+            model: std::env::var("EVR_MODEL")
+                .unwrap_or_else(|_| "evr-qwen:3.5".to_string()),
+            auth_token: std::env::var("EVR_AUTH_TOKEN")
+                .or_else(|_| std::env::var("EVR_API_KEY"))
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            agent_name: "local-spark".to_string(),
+            session_id: format!("spark_sess_{now}"),
+            task_id: format!("spark_task_{now}"),
+            trace_id: format!("spark_trace_{now}"),
+            n_ctx: 16384,
+            max_tokens: 1024,
+            timeout_secs: 120,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ChatMessage {
+    role: String,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatCompletionResp {
+    choices: Vec<ChatChoice>,
+    usage: Option<UsageInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatChoice {
+    message: ChatMessage,
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UsageInfo {
+    prompt_tokens: Option<usize>,
+    completion_tokens: Option<usize>,
+}
+
+/// InferenceEngine backed exclusively by our EVR-Universe Universal Server (`evrd`).
+/// Maintains multi-turn conversation state, sends universal correlation headers on every
+/// inference call, and publishes tool/task events to `POST /v1/telemetry/events` so evrd
+/// learns from every client universally.
+pub struct EvrUniversalEngine {
+    cfg: EvrUniversalConfig,
+    agent: ureq::Agent,
+    messages: Vec<ChatMessage>,
+    n_past: usize,
+}
+
+impl EvrUniversalEngine {
+    pub fn new(cfg: EvrUniversalConfig) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(cfg.timeout_secs))
+            .build();
+        Self {
+            cfg,
+            agent,
+            messages: Vec::new(),
+            n_past: 0,
+        }
+    }
+
+    /// Publishes an operational/tool event to EVR-Universe's universal collector (non-blocking best-effort).
+    pub fn publish_event(
+        cfg: &EvrUniversalConfig,
+        event_type: &str,
+        operation: &str,
+        status: &str,
+        tool_name: Option<&str>,
+        latency_ms: f64,
+        metadata: Value,
+    ) {
+        let url = format!("{}/v1/telemetry/events", cfg.base_url.trim_end_matches('/'));
+        let mut req = ureq::post(&url).timeout(Duration::from_secs(2));
+        if let Some(tok) = &cfg.auth_token {
+            req = req.set("Authorization", &format!("Bearer {tok}"));
+        }
+        let body = json!({
+            "agent": cfg.agent_name,
+            "session_id": cfg.session_id,
+            "task_id": cfg.task_id,
+            "trace_id": cfg.trace_id,
+            "event_type": event_type,
+            "operation": operation,
+            "status": status,
+            "tool_name": tool_name,
+            "latency_ms": latency_ms,
+            "metadata": metadata,
+        });
+        let _ = req.send_json(body);
+    }
+
+    /// Parses `<|im_start|>role\ncontent<|im_end|>` segments from the session delta into OpenAI messages.
+    fn append_delta_messages(&mut self, delta: &str) {
+        let mut rest = delta;
+        let mut parsed_any = false;
+        while let Some(start_idx) = rest.find("<|im_start|>") {
+            let after_tag = &rest[start_idx + "<|im_start|>".len()..];
+            let Some(nl_idx) = after_tag.find('\n') else {
+                break;
+            };
+            let role = after_tag[..nl_idx].trim();
+            let content_start = &after_tag[nl_idx + 1..];
+            if let Some(end_idx) = content_start.find("<|im_end|>") {
+                let content = content_start[..end_idx].trim();
+                if !content.is_empty() {
+                    let mapped_role = match role {
+                        "system" | "user" | "assistant" => role,
+                        _ => "user",
+                    };
+                    self.messages.push(ChatMessage {
+                        role: mapped_role.to_string(),
+                        content: content.to_string(),
+                    });
+                    parsed_any = true;
+                }
+                rest = &content_start[end_idx + "<|im_end|>".len()..];
+            } else {
+                break;
+            }
+        }
+        if !parsed_any && !delta.trim().is_empty() {
+            self.messages.push(ChatMessage {
+                role: "user".to_string(),
+                content: delta.trim().to_string(),
+            });
+        }
+    }
+}
+
+impl InferenceEngine for EvrUniversalEngine {
+    fn init(&mut self) -> Result<()> {
+        let url = format!("{}/v1/models", self.cfg.base_url.trim_end_matches('/'));
+        let mut req = self.agent.get(&url);
+        if let Some(tok) = &self.cfg.auth_token {
+            req = req.set("Authorization", &format!("Bearer {tok}"));
+        }
+        req.call()
+            .map_err(|e| anyhow!("EVR-Universe server unreachable at {url}: {e}"))?;
+        Ok(())
+    }
+
+    fn step_generate(
+        &mut self,
+        user_side_delta: &str,
+        sampling: &SamplingConfig,
+        cancel: &AtomicBool,
+    ) -> Result<GenerationResult> {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(GenerationResult {
+                text: String::new(),
+                stop_reason: StopReason::Cancelled,
+                prompt_tokens: 0,
+                generated_tokens: 0,
+            });
+        }
+
+        self.append_delta_messages(user_side_delta);
+
+        let url = format!(
+            "{}/v1/chat/completions",
+            self.cfg.base_url.trim_end_matches('/')
+        );
+        let mut req = self
+            .agent
+            .post(&url)
+            .set("X-EVR-Agent", &self.cfg.agent_name)
+            .set("X-StarNet-Agent", &self.cfg.agent_name)
+            .set("X-EVR-Session", &self.cfg.session_id)
+            .set("X-EVR-Task", &self.cfg.task_id)
+            .set("X-EVR-Trace", &self.cfg.trace_id);
+        if let Some(tok) = &self.cfg.auth_token {
+            req = req.set("Authorization", &format!("Bearer {tok}"));
+        }
+
+        let payload = json!({
+            "model": self.cfg.model,
+            "messages": self.messages,
+            "temperature": sampling.temperature,
+            "top_p": sampling.top_p,
+            "top_k": sampling.top_k,
+            "repetition_penalty": sampling.repeat_penalty,
+            "max_tokens": self.cfg.max_tokens,
+            "stream": false,
+        });
+
+        let resp: ChatCompletionResp = req
+            .send_json(payload)
+            .map_err(|e| anyhow!("EVR-Universe /v1/chat/completions error: {e}"))?
+            .into_json()
+            .context("Failed to decode EVR-Universe chat response JSON")?;
+
+        let choice = resp
+            .choices
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("EVR-Universe returned empty choices"))?;
+
+        let stop_reason = match choice.finish_reason.as_deref() {
+            Some("length") => StopReason::MaxTokens,
+            _ => StopReason::EndOfTurn,
+        };
+
+        let prompt_tokens = resp
+            .usage
+            .as_ref()
+            .and_then(|u| u.prompt_tokens)
+            .unwrap_or(0);
+        let generated_tokens = resp
+            .usage
+            .as_ref()
+            .and_then(|u| u.completion_tokens)
+            .unwrap_or(0);
+
+        self.n_past = prompt_tokens + generated_tokens;
+        self.messages.push(ChatMessage {
+            role: "assistant".to_string(),
+            content: choice.message.content.clone(),
+        });
+
+        Ok(GenerationResult {
+            text: choice.message.content,
+            stop_reason,
+            prompt_tokens,
+            generated_tokens,
+        })
+    }
+
+    fn reset(&mut self) {
+        self.messages.clear();
+        self.n_past = 0;
+    }
+
+    fn n_ctx(&self) -> usize {
+        self.cfg.n_ctx
+    }
+
+    fn n_past(&self) -> usize {
+        self.n_past
+    }
+}

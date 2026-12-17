@@ -1,5 +1,4 @@
-#[cfg(feature = "llama-cpp")]
-pub mod llama_engine;
+pub mod evr_engine;
 
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -810,41 +809,53 @@ async fn main() -> Result<()> {
     let workspace = std::env::current_dir()?;
     let sandbox = Arc::new(PathSandbox::new(&workspace)?);
 
-    let scripted = vec![
-        GenerationResult {
-            text: r#"{"action": "ask_user", "payload": "Confirm target directory to proceed."}"#.into(),
-            stop_reason: StopReason::EndOfTurn,
-            prompt_tokens: 50,
-            generated_tokens: 20,
-        },
-        GenerationResult {
-            text: r#"{"action": "final_answer", "payload": "All systems operational."}"#.into(),
-            stop_reason: StopReason::EndOfTurn,
-            prompt_tokens: 30,
-            generated_tokens: 15,
-        },
-    ];
-
-    let engine = MockInferenceEngine::new(4096, scripted);
+    let evr_cfg = evr_engine::EvrUniversalConfig::default();
+    let engine = evr_engine::EvrUniversalEngine::new(evr_cfg.clone());
     let (inference, _worker) = InferenceHandle::spawn(engine)?;
     let mut agent = LocalSparkAgent::new(inference);
 
     agent.register_tool(Box::new(ScopedReadFile::new(sandbox.clone())));
     agent.register_tool(Box::new(ScopedWriteFile::new(sandbox.clone())));
 
+    let goal = std::env::args()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let goal = if goal.is_empty() {
+        "Check workspace status and report readiness.".to_string()
+    } else {
+        goal
+    };
+
+    evr_engine::EvrUniversalEngine::publish_event(
+        &evr_cfg,
+        "task.started",
+        "spark_session",
+        "started",
+        None,
+        0.0,
+        serde_json::json!({"workspace": workspace.display().to_string()}),
+    );
+
     let cancel = Arc::new(AtomicBool::new(false));
-    let mut session = agent.start("Check system status", cancel).await?;
+    let mut session = agent.start(&goal, cancel).await?;
 
     match session.run_until_yield(5).await? {
         AgentOutcome::NeedsClarification(q) => {
             println!("[Clarification]: {q}");
-            println!("[User Reply]: 'Approved for /tmp'");
-            match session.resume("Approved for /tmp", 5).await? {
-                AgentOutcome::Success(ans) => println!("[Success]: {ans}"),
-                other => println!("[Unexpected outcome]: {other:?}"),
-            }
         }
-        AgentOutcome::Success(ans) => println!("[Success]: {ans}"),
+        AgentOutcome::Success(ans) => {
+            evr_engine::EvrUniversalEngine::publish_event(
+                &evr_cfg,
+                "task.completed",
+                "spark_session",
+                "success",
+                None,
+                0.0,
+                serde_json::json!({}),
+            );
+            println!("[Success]: {ans}");
+        }
         AgentOutcome::Cancelled => println!("[Cancelled]"),
     }
 
