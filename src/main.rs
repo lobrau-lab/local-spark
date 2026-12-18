@@ -736,7 +736,7 @@ impl<'a> Session<'a> {
                     "{}{}",
                     self.agent.template.format_turn(
                         self.agent.template.user_role,
-                        "Stream aborted mid-turn: output drifted off required JSON schema. Output ONLY one valid JSON object with \"action\" and \"payload\"."
+                        "Stream aborted mid-turn: output drifted off required JSON schema. Output ONLY one raw JSON object (no prose or markdown) matching: {\"action\": \"final_answer\", \"payload\": \"<your answer>\"} or {\"action\": \"call_tool\", \"payload\": {\"name\": \"<tool>\", \"arguments\": {...}}}."
                     ),
                     self.agent.template.open_turn(self.agent.template.assistant_role)
                 );
@@ -748,7 +748,7 @@ impl<'a> Session<'a> {
                     "{}{}",
                     self.agent.template.format_turn(
                         self.agent.template.user_role,
-                        "Output exceeded max_tokens before completing JSON. Respond concisely in one valid JSON object."
+                        "Output exceeded max_tokens before completing JSON. Respond concisely with ONLY one raw JSON object: {\"action\": \"final_answer\", \"payload\": \"<your answer>\"}."
                     ),
                     self.agent.template.open_turn(self.agent.template.assistant_role)
                 );
@@ -762,7 +762,9 @@ impl<'a> Session<'a> {
                         "{}{}",
                         self.agent.template.format_turn(
                             self.agent.template.user_role,
-                            &format!("JSON parsing error: {err}. Output valid JSON only.")
+                            &format!(
+                                "JSON parsing error: {err}. Output ONLY one raw JSON object: {{\"action\": \"final_answer\", \"payload\": \"<your answer>\"}} or {{\"action\": \"call_tool\", \"payload\": {{\"name\": \"<tool>\", \"arguments\": {{...}}}}}}."
+                            )
                         ),
                         self.agent.template.open_turn(self.agent.template.assistant_role)
                     );
