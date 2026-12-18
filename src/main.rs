@@ -1,4 +1,5 @@
 pub mod evr_engine;
+pub mod sandbox_cmd;
 
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -179,6 +180,9 @@ impl LocalTool for ScopedReadFile {
         let rel_path = args["path"]
             .as_str()
             .ok_or_else(|| anyhow!("Missing 'path' parameter"))?;
+        if sandbox_cmd::is_read_denied(rel_path) {
+            return Err(anyhow!("Access denied to sensitive path: {rel_path}"));
+        }
 
         let mut file = self.sandbox.open_read(rel_path)?;
         let mut content = String::new();
@@ -211,6 +215,9 @@ impl LocalTool for ScopedWriteFile {
         let rel_path = args["path"]
             .as_str()
             .ok_or_else(|| anyhow!("Missing 'path' parameter"))?;
+        if sandbox_cmd::is_read_denied(rel_path) {
+            return Err(anyhow!("Access denied to sensitive path: {rel_path}"));
+        }
         let content = args["content"]
             .as_str()
             .ok_or_else(|| anyhow!("Missing 'content' parameter"))?;
@@ -521,6 +528,8 @@ pub struct LocalSparkAgent {
     template: ChatTemplate,
     sampling: SamplingConfig,
     system_prompt: String,
+    evr_cfg: Option<evr_engine::EvrUniversalConfig>,
+    workspace_root: Option<PathBuf>,
 }
 
 impl LocalSparkAgent {
@@ -531,9 +540,16 @@ impl LocalSparkAgent {
             template: ChatTemplate::default(),
             sampling: SamplingConfig::default(),
             system_prompt: String::new(),
+            evr_cfg: None,
+            workspace_root: None,
         };
         agent.rebuild_system_prompt();
         agent
+    }
+
+    pub fn set_telemetry_config(&mut self, cfg: evr_engine::EvrUniversalConfig, workspace_root: PathBuf) {
+        self.evr_cfg = Some(cfg);
+        self.workspace_root = Some(workspace_root);
     }
 
     pub fn set_sampling_config(&mut self, config: SamplingConfig) {
@@ -645,29 +661,191 @@ impl<'a> Session<'a> {
                         return Ok(AgentOutcome::Cancelled);
                     }
 
+                    let t_start = std::time::Instant::now();
+                    let ws_root = self
+                        .agent
+                        .workspace_root
+                        .clone()
+                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+                    // Pre-check run_command policy BEFORE approval/spawn so unauthorized
+                    // commands emit `tool.invoked {status: "blocked"}` alone (UAI_SPEC §8 Lock #1).
+                    if tool_call.name == "run_command" {
+                        if let Some(argv_val) = tool_call.arguments.get("argv").and_then(|v| v.as_array()) {
+                            let argv: Vec<String> = argv_val
+                                .iter()
+                                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                                .collect();
+                            let pol = sandbox_cmd::authorize_command(&argv, &ws_root);
+                            if !pol.allowed {
+                                if let Some(cfg) = &self.agent.evr_cfg {
+                                    evr_engine::EvrUniversalEngine::publish_event(
+                                        cfg,
+                                        "tool.invoked",
+                                        "run_command",
+                                        "blocked",
+                                        Some("run_command"),
+                                        t_start.elapsed().as_secs_f64() * 1000.0,
+                                        serde_json::json!({
+                                            "tool_class": pol.tool_class,
+                                            "verifier_role": false,
+                                            "termination_reason": "blocked",
+                                            "reason": pol.reason,
+                                        }),
+                                    );
+                                }
+                                let observation = format!("Execution blocked by policy: {}", pol.reason);
+                                self.next_user_delta = format!(
+                                    "{}{}",
+                                    self.agent.template.format_turn(
+                                        self.agent.template.tool_role,
+                                        &format!("Observation: {observation}")
+                                    ),
+                                    self.agent.template.open_turn(self.agent.template.assistant_role)
+                                );
+                                continue;
+                            }
+                        }
+                    }
+
+                    let tool_class = match tool_call.name.as_str() {
+                        "write_file" | "edit_file" => "mutating",
+                        "run_command" => "verifier",
+                        _ => "diagnostic_readonly",
+                    };
+                    let artifact_refs: Vec<String> = tool_call
+                        .arguments
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .map(|p| vec![sandbox_cmd::canonicalize_artifact_ref(&ws_root, p)])
+                        .unwrap_or_default();
+
+                    if let Some(cfg) = &self.agent.evr_cfg {
+                        evr_engine::EvrUniversalEngine::publish_event(
+                            cfg,
+                            "tool.invoked",
+                            &tool_call.name,
+                            "started",
+                            Some(&tool_call.name),
+                            0.0,
+                            serde_json::json!({
+                                "tool_class": tool_class,
+                                "artifact_refs": artifact_refs,
+                            }),
+                        );
+                    }
+
+                    let mut exec_ok: Option<bool> = None;
+                    let mut completed_meta: Option<serde_json::Value> = None;
+                    let mut blocked_or_denied = false;
+
                     let observation = match self.agent.tools.get(&tool_call.name) {
                         Some(tool) => {
                             if tool.requires_approval() {
                                 let approved = self.request_approval_async(&tool_call).await?;
                                 if !approved {
+                                    blocked_or_denied = true;
+                                    if let Some(cfg) = &self.agent.evr_cfg {
+                                        evr_engine::EvrUniversalEngine::publish_event(
+                                            cfg,
+                                            "tool.invoked",
+                                            &tool_call.name,
+                                            "blocked",
+                                            Some(&tool_call.name),
+                                            t_start.elapsed().as_secs_f64() * 1000.0,
+                                            serde_json::json!({
+                                                "tool_class": tool_class,
+                                                "termination_reason": "blocked",
+                                                "reason": "operator_rejected",
+                                            }),
+                                        );
+                                    }
                                     "Tool execution rejected by user.".to_string()
                                 } else if self.cancel.load(Ordering::Relaxed) {
                                     return Ok(AgentOutcome::Cancelled);
+                                } else if tool_call.name == "run_command" {
+                                    let argv: Vec<String> = tool_call
+                                        .arguments
+                                        .get("argv")
+                                        .and_then(|v| v.as_array())
+                                        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+                                        .unwrap_or_default();
+                                    let timeout_secs = tool_call
+                                        .arguments
+                                        .get("timeout_secs")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(sandbox_cmd::DEFAULT_TIMEOUT_SECS);
+                                    let use_sandbox = std::env::var("SPARK_OS_SANDBOX").map(|v| v != "0").unwrap_or(true);
+                                    match sandbox_cmd::execute_confined_command(&argv, &ws_root, timeout_secs, use_sandbox).await {
+                                        Ok(meta) => {
+                                            exec_ok = meta.success;
+                                            completed_meta = Some(meta.to_completed_metadata());
+                                            meta.captured_output_for_model
+                                        }
+                                        Err(err) => {
+                                            exec_ok = Some(false);
+                                            format!("Execution failure: {err}")
+                                        }
+                                    }
                                 } else {
                                     match tool.execute(tool_call.arguments).await {
-                                        Ok(res) => res,
-                                        Err(err) => format!("Execution failure: {err}"),
+                                        Ok(res) => {
+                                            exec_ok = Some(true);
+                                            res
+                                        }
+                                        Err(err) => {
+                                            exec_ok = Some(false);
+                                            format!("Execution failure: {err}")
+                                        }
                                     }
                                 }
                             } else {
                                 match tool.execute(tool_call.arguments).await {
-                                    Ok(res) => res,
-                                    Err(err) => format!("Execution failure: {err}"),
+                                    Ok(res) => {
+                                        exec_ok = Some(true);
+                                        res
+                                    }
+                                    Err(err) => {
+                                        exec_ok = Some(false);
+                                        format!("Execution failure: {err}")
+                                    }
                                 }
                             }
                         }
-                        None => format!("Error: Tool '{}' not recognized.", tool_call.name),
+                        None => {
+                            exec_ok = Some(false);
+                            format!("Error: Tool '{}' not recognized.", tool_call.name)
+                        }
                     };
+
+                    if !blocked_or_denied {
+                        if let Some(cfg) = &self.agent.evr_cfg {
+                            let elapsed_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+                            let meta = completed_meta.unwrap_or_else(|| {
+                                serde_json::json!({
+                                    "tool_class": tool_class,
+                                    "verifier_role": false,
+                                    "artifact_refs": artifact_refs,
+                                    "exit_code": if exec_ok == Some(true) { serde_json::json!(0) } else { serde_json::json!(1) },
+                                    "signal": serde_json::Value::Null,
+                                    "termination_reason": "exit",
+                                    "duration_ms": elapsed_ms as u64,
+                                    "success": exec_ok,
+                                    "redaction_applied": true,
+                                })
+                            });
+                            let status = if exec_ok == Some(true) { "success" } else { "error" };
+                            evr_engine::EvrUniversalEngine::publish_event(
+                                cfg,
+                                "tool.completed",
+                                &tool_call.name,
+                                status,
+                                Some(&tool_call.name),
+                                elapsed_ms,
+                                meta,
+                            );
+                        }
+                    }
 
                     self.next_user_delta = format!(
                         "{}{}",
@@ -813,9 +991,16 @@ async fn main() -> Result<()> {
     let engine = evr_engine::EvrUniversalEngine::new(evr_cfg.clone());
     let (inference, _worker) = InferenceHandle::spawn(engine)?;
     let mut agent = LocalSparkAgent::new(inference);
+    let canon_ws = workspace.canonicalize()?;
+    agent.set_telemetry_config(evr_cfg.clone(), canon_ws.clone());
 
+    let use_os_sandbox = std::env::var("SPARK_OS_SANDBOX").map(|v| v != "0").unwrap_or(true);
     agent.register_tool(Box::new(ScopedReadFile::new(sandbox.clone())));
     agent.register_tool(Box::new(ScopedWriteFile::new(sandbox.clone())));
+    agent.register_tool(Box::new(sandbox_cmd::ScopedEditFile::new(sandbox.clone(), canon_ws.clone())));
+    agent.register_tool(Box::new(sandbox_cmd::ScopedListDir::new(canon_ws.clone())));
+    agent.register_tool(Box::new(sandbox_cmd::ScopedGrep::new(canon_ws.clone())));
+    agent.register_tool(Box::new(sandbox_cmd::ScopedRunCommand::new(canon_ws.clone(), use_os_sandbox)));
 
     let goal = std::env::args()
         .skip(1)
@@ -999,6 +1184,88 @@ mod tests {
 
         assert!(sandbox.open_read("/etc/passwd").is_err());
         assert!(sandbox.open_write("/tmp/foo.txt").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_sha256_nist_vectors_and_hex32_trace_id() {
+        assert_eq!(
+            sandbox_cmd::sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sandbox_cmd::sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let tid = sandbox_cmd::generate_trace_id_hex32();
+        assert_eq!(tid.len(), 32);
+        assert!(tid.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    }
+
+    #[test]
+    fn test_authorize_command_policy() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        // Shell & network tools must be blocked
+        assert!(!sandbox_cmd::authorize_command(&["sh".into(), "-c".into(), "echo hi".into()], ws.path()).allowed);
+        assert!(!sandbox_cmd::authorize_command(&["curl".into(), "http://127.0.0.1:8080".into()], ws.path()).allowed);
+        // Destructive git subcommands & -c must be blocked
+        assert!(!sandbox_cmd::authorize_command(&["git".into(), "reset".into(), "--hard".into()], ws.path()).allowed);
+        assert!(!sandbox_cmd::authorize_command(&["git".into(), "-c".into(), "core.sshCommand=x".into(), "status".into()], ws.path()).allowed);
+        assert!(!sandbox_cmd::authorize_command(&["git".into(), "push".into()], ws.path()).allowed);
+        assert!(!sandbox_cmd::authorize_command(&["python3".into(), "-c".into(), "print(1)".into()], ws.path()).allowed);
+        assert!(!sandbox_cmd::authorize_command(&["rg".into(), "--pre".into(), "cat".into(), "foo".into()], ws.path()).allowed);
+        // Read-only git and unittest verifier must be allowed
+        let git_ok = sandbox_cmd::authorize_command(&["git".into(), "status".into()], ws.path());
+        assert!(git_ok.allowed && !git_ok.verifier_role);
+        let ut_ok = sandbox_cmd::authorize_command(&["python3".into(), "-m".into(), "unittest".into(), "test_a.py".into()], ws.path());
+        assert!(ut_ok.allowed && ut_ok.verifier_role && ut_ok.tool_class == "verifier");
+        Ok(())
+    }
+
+    #[test]
+    fn test_read_denylist_blocks_secrets() {
+        assert!(sandbox_cmd::is_read_denied(".env"));
+        assert!(sandbox_cmd::is_read_denied("sub/.env.local"));
+        assert!(sandbox_cmd::is_read_denied("certs/server.pem"));
+        assert!(sandbox_cmd::is_read_denied("keys/id.key"));
+        assert!(sandbox_cmd::is_read_denied(".ssh/id_ed25519"));
+        assert!(!sandbox_cmd::is_read_denied("src/main.rs"));
+    }
+
+    #[tokio::test]
+    async fn test_edit_file_unique_match_and_run_command_metadata() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon_ws = ws.path().canonicalize()?;
+        let fpath = canon_ws.join("sample.py");
+        std::fs::write(&fpath, "def add(a, b):\n    return a - b\n")?;
+
+        let sandbox = Arc::new(PathSandbox::new(&canon_ws)?);
+        let editor = sandbox_cmd::ScopedEditFile::new(sandbox.clone(), canon_ws.clone());
+        let res = editor
+            .execute(serde_json::json!({
+                "path": "sample.py",
+                "old_string": "return a - b",
+                "new_string": "return a + b"
+            }))
+            .await?;
+        assert!(res.contains("Atomically patched"));
+        assert!(std::fs::read_to_string(&fpath)?.contains("return a + b"));
+
+        // Run python3 -m py_compile sample.py (use_os_sandbox=false for nested-Seatbelt CI safety)
+        let meta = sandbox_cmd::execute_confined_command(
+            &["python3".into(), "-m".into(), "py_compile".into(), "sample.py".into()],
+            &canon_ws,
+            10,
+            false,
+        )
+        .await?;
+        assert_eq!(meta.exit_code, Some(0));
+        assert_eq!(meta.termination_reason, "exit");
+        assert!(meta.verifier_role);
+        assert_eq!(meta.success, Some(true));
+        let j = meta.to_completed_metadata();
+        assert!(j.get("stdout").is_none() && j.get("stderr").is_none() && j.get("output").is_none());
+        assert_eq!(j["exit_code"], 0);
         Ok(())
     }
 }

@@ -1,8 +1,12 @@
+use crate::sandbox_cmd::generate_trace_id_hex32;
 use crate::{GenerationResult, InferenceEngine, SamplingConfig, StopReason};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Configuration for routing all inference and telemetry through EVR-Universe (`evrd`).
@@ -12,12 +16,40 @@ pub struct EvrUniversalConfig {
     pub model: String,
     pub auth_token: Option<String>,
     pub agent_name: String,
+    pub owner_scope: String,
     pub session_id: String,
     pub task_id: String,
     pub trace_id: String,
+    pub attempt_id: u64,
+    pub sequence: Arc<AtomicU64>,
     pub n_ctx: usize,
     pub max_tokens: usize,
     pub timeout_secs: u64,
+}
+
+fn load_default_auth_token() -> Option<String> {
+    if let Ok(tok) = std::env::var("EVR_AUTH_TOKEN").or_else(|_| std::env::var("EVR_API_KEY")) {
+        let trimmed = tok.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    let home = std::env::var("HOME").ok()?;
+    let path = PathBuf::from(home).join(".evr").join("auth_token");
+    let meta = std::fs::metadata(&path).ok()?;
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        eprintln!(
+            "[spark] refusing auth_token at {} with insecure permissions {:04o} (must be <= 0600)",
+            path.display(),
+            mode
+        );
+        return None;
+    }
+    std::fs::read_to_string(&path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 impl Default for EvrUniversalConfig {
@@ -26,19 +58,29 @@ impl Default for EvrUniversalConfig {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
+        let attempt_id = std::env::var("SPARK_ATTEMPT_ID")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
         Self {
             base_url: std::env::var("EVR_BASE_URL")
                 .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string()),
             model: std::env::var("EVR_MODEL")
-                .unwrap_or_else(|_| "evr-qwen:3.5".to_string()),
-            auth_token: std::env::var("EVR_AUTH_TOKEN")
-                .or_else(|_| std::env::var("EVR_API_KEY"))
-                .ok()
-                .filter(|s| !s.trim().is_empty()),
+                .unwrap_or_else(|_| "EVR-LUNI".to_string()),
+            auth_token: load_default_auth_token(),
             agent_name: "local-spark".to_string(),
+            owner_scope: "local:tk:ops".to_string(),
             session_id: format!("spark_sess_{now}"),
-            task_id: format!("spark_task_{now}"),
-            trace_id: format!("spark_trace_{now}"),
+            task_id: std::env::var("SPARK_TASK_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("spark_task_{now}")),
+            trace_id: std::env::var("SPARK_TRACE_ID")
+                .ok()
+                .filter(|s| s.len() == 32 && s.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()))
+                .unwrap_or_else(generate_trace_id_hex32),
+            attempt_id,
+            sequence: Arc::new(AtomicU64::new(0)),
             n_ctx: 16384,
             max_tokens: 1024,
             timeout_secs: 120,
@@ -109,11 +151,16 @@ impl EvrUniversalEngine {
         if let Some(tok) = &cfg.auth_token {
             req = req.set("Authorization", &format!("Bearer {tok}"));
         }
+        let seq = cfg.sequence.fetch_add(1, Ordering::SeqCst);
         let body = json!({
+            "schema_version": "uai-1.0",
+            "owner_scope": cfg.owner_scope,
             "agent": cfg.agent_name,
             "session_id": cfg.session_id,
             "task_id": cfg.task_id,
             "trace_id": cfg.trace_id,
+            "attempt_id": cfg.attempt_id,
+            "sequence_id": seq,
             "event_type": event_type,
             "operation": operation,
             "status": status,
