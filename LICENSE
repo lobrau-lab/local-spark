@@ -1,0 +1,55 @@
+Local Spark Custom Attribution & Commercial Royalty License (v1.0)
+
+Copyright (c) 2026 lordlobrau@gmail.com. All Rights Reserved.
+
+1. Scope
+This License governs the Local Spark (`local-spark-agent`) source code,
+compiled binaries, configuration templates, documentation, and derivative
+works ("Software") published by lordlobrau@gmail.com.
+
+2. Mandatory Attribution (All Uses)
+Any person or entity using, hosting, modifying, or redistributing the
+Software or products/services powered by the Software must provide clear,
+visible credit to:
+- The owner's GitHub repository (`lobrau-lab/local-spark`), and
+- The Local Spark project name and owner (`lordlobrau@gmail.com`)
+in all documentation, credits, user interfaces, or public distributions,
+and must include a copy of this License with any redistribution.
+
+3. Non-Commercial Use (Free)
+Personal, educational, and non-commercial research use is permitted without
+royalty fees, provided all Mandatory Attribution requirements in Section 2
+are met.
+
+4. Commercial Use (10% Gross Revenue Royalty)
+Any commercial use of the Software or derivative works—including paid
+products, hosted APIs/SaaS, commercial services, or monetized deployments—
+requires:
+  a. Prior or concurrent written notice to lordlobrau@gmail.com identifying
+     the product/service and licensee contact details; and
+  b. Payment of a ten percent (10%) royalty on gross revenue attributable to
+     the Software or derivative works, reported and paid within thirty (30)
+     days after the end of each calendar quarter.
+
+5. Payment Instructions
+Commercial royalty payments may be sent via Cash App to:
+  $lobrau64
+or via another payment method agreed in writing with:
+  lordlobrau@gmail.com
+Include the licensee name, reporting period, and Local Spark project name in
+the payment memo, and send a confirmation email to lordlobrau@gmail.com.
+
+6. Third-Party Dependencies
+This Software links standard third-party open-source Rust crates declared in
+`Cargo.toml` (`tokio`, `async-trait`, `serde`, `serde_json`, `anyhow`,
+`libc`, `ureq`, and `tempfile` for tests). Those dependencies remain governed
+by their respective open-source licenses.
+
+7. No Warranty & Limitation of Liability
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED. IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM,
+DAMAGES, OR OTHER LIABILITY ARISING FROM THE SOFTWARE OR ITS USE.
+
+Note: This file records the owner's stated licensing terms. It is not legal
+advice; have qualified legal counsel review it before relying on it for
+commercial enforcement.
