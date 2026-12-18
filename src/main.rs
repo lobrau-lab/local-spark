@@ -1084,15 +1084,31 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    // Interactive daily-driver `spark` REPL
+    // Interactive daily-driver `spark` REPL — Industrial Amber / Copper-Gold Rust Forge theme
     let (mut agent, mut _worker) = build_agent_for_config(&evr_cfg, &sandbox, &canon_ws, use_os_sandbox)?;
-    println!("⚡ Local Spark REPL (EVR-Universe) — workspace: {}", canon_ws.display());
-    println!("   model={} | session={} | trace={}", evr_cfg.model, evr_cfg.session_id, evr_cfg.trace_id);
-    println!("   commands: /help  /models  /model <id>  /status  /trace  /quit");
+    let is_tty = unsafe { libc::isatty(libc::STDOUT_FILENO) == 1 };
+    let rail_stop = Arc::new(AtomicBool::new(false));
+    let rail_dock = Arc::new(AtomicBool::new(is_tty && std::env::var("SPARK_NO_RAIL").as_deref() != Ok("1")));
+    if rail_dock.load(Ordering::Relaxed) {
+        // Reserve row 1 for live pinned Forge telemetry rail; chat scrolls in rows 2..bottom.
+        print!("\x1b[2J\x1b[2;999r\x1b[2;1H");
+        let _ = io::stdout().flush();
+    }
+    let _rail_handle = evr_engine::EvrUniversalEngine::spawn_forge_telemetry_rail(
+        evr_cfg.clone(),
+        rail_stop.clone(),
+        rail_dock.clone(),
+    );
+
+    println!("\x1b[38;5;214m┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓\x1b[0m");
+    println!("\x1b[38;5;214m┃\x1b[0m  \x1b[1;38;5;220m⚡ LOCAL SPARK // RUST FORGE\x1b[0m  \x1b[38;5;172m(Sandboxed Agent · EVR-Universe)\x1b[0m     \x1b[38;5;214m┃\x1b[0m");
+    println!("\x1b[38;5;214m┃\x1b[0m  \x1b[38;5;246mws:\x1b[0m {:<63} \x1b[38;5;214m┃\x1b[0m", canon_ws.display().to_string().chars().take(63).collect::<String>());
+    println!("\x1b[38;5;214m┃\x1b[0m  \x1b[38;5;246m/help · /models · /model <id> · /status · /dock · /trace · /quit\x1b[0m   \x1b[38;5;214m┃\x1b[0m");
+    println!("\x1b[38;5;214m┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛\x1b[0m");
 
     let mut task_counter: u64 = 0;
     loop {
-        print!("\nspark> ");
+        print!("\n\x1b[1;38;5;214m⚡ spark\x1b[38;5;172m»\x1b[0m ");
         io::stdout().flush()?;
         let mut line = String::new();
         let n = io::stdin().read_line(&mut line)?;
@@ -1104,19 +1120,32 @@ async fn main() -> Result<()> {
             continue;
         }
         if trimmed == "/quit" || trimmed == "/exit" {
-            println!("bye.");
+            println!("\x1b[38;5;246mforge closed.\x1b[0m");
             break;
         }
+        if trimmed == "/dock" {
+            let next = !rail_dock.load(Ordering::Relaxed);
+            rail_dock.store(next, Ordering::Relaxed);
+            if next && is_tty {
+                print!("\x1b[2;999r");
+            } else if is_tty {
+                print!("\x1b[r");
+            }
+            let _ = io::stdout().flush();
+            println!("  \x1b[38;5;214m[Forge live telemetry rail {}]\x1b[0m", if next { "PINNED" } else { "HIDDEN" });
+            continue;
+        }
         if trimmed == "/help" {
-            println!("  /models       List models registered in evrd");
-            println!("  /model <id>   Switch active model on evrd");
-            println!("  /status       Show live evrd telemetry footer");
-            println!("  /trace        Show current trace_id & replay URL");
-            println!("  /quit         Exit spark REPL");
+            println!("  \x1b[38;5;214m/models\x1b[0m       List models registered in evrd");
+            println!("  \x1b[38;5;214m/model <id>\x1b[0m   Switch active model on evrd");
+            println!("  \x1b[38;5;214m/status\x1b[0m       Show live evrd telemetry snapshot");
+            println!("  \x1b[38;5;214m/dock\x1b[0m         Toggle pinned live telemetry rail");
+            println!("  \x1b[38;5;214m/trace\x1b[0m        Show current trace_id & replay URL");
+            println!("  \x1b[38;5;214m/quit\x1b[0m         Exit spark REPL");
             continue;
         }
         if trimmed == "/status" {
-            println!("  [evrd] {}", evr_engine::EvrUniversalEngine::fetch_footer_summary(&evr_cfg));
+            println!("  \x1b[38;5;220m[evrd]\x1b[0m {}", evr_engine::EvrUniversalEngine::fetch_footer_summary(&evr_cfg));
             continue;
         }
         if trimmed == "/trace" {
@@ -1128,8 +1157,8 @@ async fn main() -> Result<()> {
             match evr_engine::EvrUniversalEngine::list_models(&evr_cfg) {
                 Ok(models) => {
                     for m in models {
-                        let mark = if m == evr_cfg.model { "*" } else { " " };
-                        println!("  {mark} {m}");
+                        let mark = if m == evr_cfg.model { "▸" } else { " " };
+                        println!("  \x1b[38;5;214m{mark}\x1b[0m {m}");
                     }
                 }
                 Err(e) => eprintln!("  [error] {e}"),
@@ -1147,7 +1176,7 @@ async fn main() -> Result<()> {
                 Ok((new_agent, new_worker)) => {
                     agent = new_agent;
                     _worker = new_worker;
-                    println!("  switched model -> {}", evr_cfg.model);
+                    println!("  \x1b[38;5;214mswitched model -> {}\x1b[0m", evr_cfg.model);
                 }
                 Err(e) => eprintln!("  [error] failed to switch model: {e}"),
             }
@@ -1178,8 +1207,8 @@ async fn main() -> Result<()> {
 
         let mut outcome = session.run_until_yield(10).await;
         while let Ok(AgentOutcome::NeedsClarification(q)) = outcome {
-            println!("\n[spark asks]: {q}");
-            print!("answer> ");
+            println!("\n\x1b[38;5;220m[spark asks]:\x1b[0m {q}");
+            print!("\x1b[38;5;214manswer»\x1b[0m ");
             io::stdout().flush()?;
             let mut ans = String::new();
             if io::stdin().read_line(&mut ans)? == 0 {
@@ -1206,7 +1235,12 @@ async fn main() -> Result<()> {
             Ok(AgentOutcome::NeedsClarification(q)) => println!("\n[Clarification]: {q}"),
             Err(e) => eprintln!("\n[error] {e}"),
         }
-        println!("[{}]", evr_engine::EvrUniversalEngine::fetch_footer_summary(&evr_cfg));
+        println!("\x1b[38;5;244m[{}]\x1b[0m", evr_engine::EvrUniversalEngine::fetch_footer_summary(&evr_cfg));
+    }
+    rail_stop.store(true, Ordering::Relaxed);
+    if is_tty {
+        print!("\x1b[r\x1b[0m");
+        let _ = io::stdout().flush();
     }
     Ok(())
 }

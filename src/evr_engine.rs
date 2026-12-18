@@ -213,27 +213,140 @@ impl EvrUniversalEngine {
             req = req.set("Authorization", &format!("Bearer {tok}"));
         }
         let Ok(resp) = req.call() else {
-            return format!("{} | evrd: unreachable | trace={}", cfg.model, &cfg.trace_id[..8]);
+            return format!("{} | evrd: offline | trace={}", cfg.model, &cfg.trace_id[..8]);
         };
         let Ok(val) = resp.into_json::<Value>() else {
             return format!("{} | evrd: ok | trace={}", cfg.model, &cfg.trace_id[..8]);
         };
+        Self::format_forge_strip(cfg, &val, true)
+    }
+
+    /// Formats the Industrial-Amber Rust Forge telemetry strip for spark's live pinned rail.
+    pub fn format_forge_strip(cfg: &EvrUniversalConfig, val: &Value, connected: bool) -> String {
         let inf = val.get("inference");
+        let hw = val.get("hardware");
+        let rel = val.get("reliability");
+        let scores = val.get("scores");
         let tps = inf
             .and_then(|i| i.get("tokens_per_sec"))
             .and_then(|v| v.as_f64())
-            .map(|v| format!("{v:.1} tok/s"))
-            .unwrap_or_else(|| "-- tok/s".to_string());
-        let in_tok = inf.and_then(|i| i.get("total_input_tokens")).and_then(|v| v.as_u64()).unwrap_or(0);
-        let out_tok = inf.and_then(|i| i.get("total_output_tokens")).and_then(|v| v.as_u64()).unwrap_or(0);
+            .map(|v| format!("{v:.1}t/s"))
+            .unwrap_or_else(|| "--t/s".to_string());
+        let ttft = inf
+            .and_then(|i| i.get("avg_ttft_ms"))
+            .and_then(|v| v.as_f64())
+            .map(|v| format!("{v:.0}ms"))
+            .unwrap_or_else(|| "--ms".to_string());
+        let itl = inf
+            .and_then(|i| i.get("avg_itl_ms"))
+            .and_then(|v| v.as_f64())
+            .map(|v| format!("{v:.1}ms"))
+            .unwrap_or_else(|| "--ms".to_string());
+        let ram = hw
+            .and_then(|h| h.get("ram_percent"))
+            .and_then(|v| v.as_f64())
+            .map(|v| format!("{v:.0}%"))
+            .unwrap_or_else(|| "--%".to_string());
+        let watts = hw
+            .and_then(|h| h.get("power_draw_watts"))
+            .and_then(|v| v.as_f64())
+            .map(|v| format!("{v:.0}W"))
+            .unwrap_or_else(|| "--W".to_string());
+        let r_task = rel
+            .and_then(|r| r.get("r_task"))
+            .and_then(|v| v.as_f64())
+            .map(|v| format!("{v:.3}"))
+            .unwrap_or_else(|| "--".to_string());
+        let honesty = scores
+            .and_then(|s| s.get("total_points"))
+            .and_then(|v| v.as_i64())
+            .map(|v| format!("{v:+}"))
+            .unwrap_or_else(|| "--".to_string());
+        let dot = if connected { "LIVE" } else { "SYNC" };
         format!(
-            "{} | {} | {} in / {} out | trace={}",
+            "SPARK//FORGE [{dot}] │ {} │ {tps} TTFT:{ttft} ITL:{itl} │ RAM:{ram} {watts} │ R:{r_task} H:{honesty} │ #{}",
             cfg.model,
-            tps,
-            in_tok,
-            out_tok,
             &cfg.trace_id[..8]
         )
+    }
+
+    /// Spawns a background auto-connecting SSE telemetry rail pinned to row 1 for spark REPL.
+    pub fn spawn_forge_telemetry_rail(
+        cfg: EvrUniversalConfig,
+        stop: Arc<AtomicBool>,
+        dock_enabled: Arc<AtomicBool>,
+    ) -> std::thread::JoinHandle<()> {
+        use std::io::{BufRead, BufReader, Write as _};
+        std::thread::Builder::new()
+            .name("spark-forge-telemetry".into())
+            .spawn(move || {
+                let is_tty = unsafe { libc::isatty(libc::STDOUT_FILENO) == 1 };
+                let render = |line: &str, connected: bool| {
+                    if !is_tty || !dock_enabled.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let bg = if connected { "\x1b[48;5;52m\x1b[38;5;220m" } else { "\x1b[48;5;236m\x1b[38;5;214m" };
+                    let mut out = std::io::stdout().lock();
+                    let _ = write!(out, "\x1b7\x1b[1;1H{bg}\x1b[1m {line} \x1b[0m\x1b[K\x1b8");
+                    let _ = out.flush();
+                };
+
+                while !stop.load(Ordering::Relaxed) {
+                    let stream_url = format!("{}/v1/numops/stream?interval_ms=1500", cfg.base_url.trim_end_matches('/'));
+                    let mut req = ureq::get(&stream_url)
+                        .set("Accept", "text/event-stream")
+                        .timeout(Duration::from_secs(6));
+                    if let Some(tok) = &cfg.auth_token {
+                        req = req.set("Authorization", &format!("Bearer {tok}"));
+                    }
+                    match req.call() {
+                        Ok(resp) => {
+                            let reader = BufReader::new(resp.into_reader());
+                            for raw in reader.lines() {
+                                if stop.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                let Ok(line) = raw else { break };
+                                let trimmed = line.trim();
+                                if let Some(payload) = trimmed.strip_prefix("data:") {
+                                    if let Ok(val) = serde_json::from_str::<Value>(payload.trim()) {
+                                        let strip = Self::format_forge_strip(&cfg, &val, true);
+                                        render(&strip, true);
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            // Fallback single snapshot poll when SSE stream is unavailable
+                            let snap_url = format!("{}/v1/numops/snapshot", cfg.base_url.trim_end_matches('/'));
+                            let mut sreq = ureq::get(&snap_url).timeout(Duration::from_secs(2));
+                            if let Some(tok) = &cfg.auth_token {
+                                sreq = sreq.set("Authorization", &format!("Bearer {tok}"));
+                            }
+                            if let Ok(resp) = sreq.call() {
+                                if let Ok(val) = resp.into_json::<Value>() {
+                                    let strip = Self::format_forge_strip(&cfg, &val, true);
+                                    render(&strip, true);
+                                }
+                            } else {
+                                let offline = format!(
+                                    "SPARK//FORGE [RECONNECTING] │ {} │ evrd offline │ #{}",
+                                    cfg.model,
+                                    &cfg.trace_id[..8]
+                                );
+                                render(&offline, false);
+                            }
+                            for _ in 0..20 {
+                                if stop.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                        }
+                    }
+                }
+            })
+            .expect("spawn spark-forge-telemetry thread")
     }
 
     /// Parses `<|im_start|>role\ncontent<|im_end|>` segments from the session delta into OpenAI messages.
