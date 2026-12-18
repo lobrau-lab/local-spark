@@ -190,10 +190,40 @@ pub fn canonicalize_artifact_ref(workspace_root: &Path, rel: &str) -> String {
     if trimmed == "*" {
         return "*".to_string();
     }
+    if trimmed.contains('\0') {
+        return String::new();
+    }
     let joined = workspace_root.join(trimmed);
     if let Ok(canon) = joined.canonicalize() {
         if let Ok(stripped) = canon.strip_prefix(workspace_root) {
             return stripped.to_string_lossy().replace('\\', "/");
+        }
+    }
+    // For non-existent files (e.g. write_file creating a new file), canonicalize the nearest
+    // existing parent directory and re-attach validated relative segments.
+    let mut missing_tail: Vec<String> = Vec::new();
+    let mut cur = joined.as_path();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        let s = name.to_string_lossy().to_string();
+        if s == ".." || s == "." {
+            return String::new();
+        }
+        missing_tail.push(s);
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    if let Ok(canon_parent) = cur.canonicalize() {
+        if let Ok(base) = canon_parent.strip_prefix(workspace_root) {
+            let mut full = base.to_path_buf();
+            for seg in missing_tail.into_iter().rev() {
+                full.push(seg);
+            }
+            return full.to_string_lossy().replace('\\', "/");
         }
     }
     trimmed.trim_start_matches("./").replace('\\', "/")
@@ -536,10 +566,19 @@ async fn drain_stream<R: tokio::io::AsyncRead + Unpin>(mut reader: R, cap: usize
 #[cfg(target_os = "macos")]
 fn build_seatbelt_profile(workspace_root: &Path) -> String {
     let ws = workspace_root.to_string_lossy().replace('"', "\\\"");
+    let home = std::env::var("HOME").unwrap_or_default().replace('"', "\\\"");
+    let mut read_denies = String::new();
+    if !home.is_empty() {
+        read_denies.push_str(&format!(
+            "(deny file-read* (subpath \"{home}/.ssh\") (subpath \"{home}/.evr\") (subpath \"{home}/.aws\"))\n"
+        ));
+    }
     format!(
         "(version 1)\n\
          (allow default)\n\
          (deny network*)\n\
+         {read_denies}\
+         (deny file-read* (subpath \"{ws}/.git/hooks\"))\n\
          (deny file-write*)\n\
          (allow file-write* (subpath \"{ws}\") (subpath \"/private/tmp\") (subpath \"/tmp\") (literal \"/dev/null\"))\n"
     )
@@ -573,9 +612,10 @@ fn spawn_confined_command(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    // Explicitly sanitize inherited file descriptors (>= 3) before execve (Critical Issue #2).
+    // Explicitly isolate process group (setpgid) and sanitize inherited FDs (>= 3) before execve.
     unsafe {
         cmd.pre_exec(|| {
+            let _ = libc::setpgid(0, 0);
             let max_fd = libc::sysconf(libc::_SC_OPEN_MAX);
             let upper = if max_fd > 3 && max_fd < 4096 { max_fd as i32 } else { 256 };
             for fd in 3..upper {
@@ -623,6 +663,12 @@ pub async fn execute_confined_command(
         }
         Ok(Err(e)) => return Err(anyhow!("wait error: {e}")),
         Err(_) => {
+            // Kill the entire process group so grandchild processes cannot survive timeout or hold pipes open.
+            if let Some(pid) = child.id() {
+                unsafe {
+                    let _ = libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+                }
+            }
             let _ = child.kill().await;
             let _ = child.wait().await;
             (None, Some(libc::SIGKILL), "timeout".to_string(), true)
@@ -739,6 +785,8 @@ struct EditFileArgs {
     path: String,
     old_string: String,
     new_string: String,
+    #[serde(default)]
+    expected_sha256: Option<String>,
 }
 
 pub struct ScopedEditFile {
@@ -771,6 +819,17 @@ impl LocalTool for ScopedEditFile {
             use std::io::Read as _;
             let mut f = self.sandbox.open_read(&parsed.path)?;
             f.read_to_string(&mut content)?;
+        }
+        if let Some(exp) = &parsed.expected_sha256 {
+            let actual = sha256_hex(content.as_bytes());
+            if !actual.eq_ignore_ascii_case(exp.trim()) {
+                return Err(anyhow!(
+                    "stale patch rejected for '{}': expected sha256={}, actual={}",
+                    parsed.path,
+                    exp.trim(),
+                    actual
+                ));
+            }
         }
         let count = content.matches(&parsed.old_string).count();
         if count == 0 {

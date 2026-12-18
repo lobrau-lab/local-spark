@@ -878,6 +878,12 @@ impl<'a> Session<'a> {
 
         tokio::select! {
             res = tokio::task::spawn_blocking(move || {
+                let allow_non_tty = std::env::var("SPARK_ACCEPTANCE_STDIN_APPROVAL").as_deref() == Ok("1");
+                let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 };
+                if !is_tty && !allow_non_tty {
+                    eprintln!("[SECURITY AUDIT] Non-TTY stdin rejected execution of '{name}' (fail-closed).");
+                    return Ok(false);
+                }
                 print!("\n[SECURITY AUDIT] Authorize execution of '{name}' with arguments:\n{args_pretty}\nAllow? [y/N]: ");
                 io::stdout().flush().map_err(|e| anyhow!("{e}"))?;
                 let mut input = String::new();
