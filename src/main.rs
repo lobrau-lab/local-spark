@@ -244,6 +244,7 @@ pub enum StopReason {
     EndOfTurn,
     MaxTokens,
     Cancelled,
+    SchemaGuardAbort,
 }
 
 #[derive(Debug, Clone)]
@@ -532,6 +533,33 @@ pub struct LocalSparkAgent {
     workspace_root: Option<PathBuf>,
 }
 
+const MAX_L0_MEMORY_BYTES: usize = 1200;
+
+/// Loads optional workspace-local L0 memory from `<workspace>/.spark/memory.md`.
+/// Rejects symlinks (O_NOFOLLOW / symlink_metadata) and caps length to keep the
+/// static KV prefix compact and deterministic.
+pub fn load_project_l0_memory(workspace_root: &Path) -> Option<String> {
+    let mem_path = workspace_root.join(".spark").join("memory.md");
+    let meta = std::fs::symlink_metadata(&mem_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&mem_path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= MAX_L0_MEMORY_BYTES {
+        Some(trimmed.to_string())
+    } else {
+        let mut end = MAX_L0_MEMORY_BYTES;
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        Some(trimmed[..end].to_string())
+    }
+}
+
 impl LocalSparkAgent {
     pub fn new(inference: InferenceHandle) -> Self {
         let mut agent = Self {
@@ -550,6 +578,7 @@ impl LocalSparkAgent {
     pub fn set_telemetry_config(&mut self, cfg: evr_engine::EvrUniversalConfig, workspace_root: PathBuf) {
         self.evr_cfg = Some(cfg);
         self.workspace_root = Some(workspace_root);
+        self.rebuild_system_prompt();
     }
 
     pub fn set_sampling_config(&mut self, config: SamplingConfig) {
@@ -566,10 +595,17 @@ impl LocalSparkAgent {
         for tool in self.tools.values() {
             tool_manifest.push_str(&format!("- {}: {}\n", tool.name(), tool.description()));
         }
+        let l0_mem = self
+            .workspace_root
+            .as_deref()
+            .and_then(load_project_l0_memory)
+            .map(|m| format!("\nProject Memory (L0 .spark/memory.md):\n{m}\n"))
+            .unwrap_or_default();
 
+        // Keep system prompt + tool manifest + L0 memory byte-identical at prefix for warm KV cache hits.
         self.system_prompt = format!(
             "You are Local Spark, a private on-device agent.\n\
-            Available Tools:\n{tool_manifest}\n\
+            Available Tools:\n{tool_manifest}{l0_mem}\n\
             Output strictly a single JSON object matching one of these shapes:\n\
             {{\"action\": \"call_tool\", \"payload\": {{\"name\": \"<name>\", \"arguments\": {{...}}}}}}\n\
             {{\"action\": \"ask_user\", \"payload\": \"<question>\"}}\n\
@@ -630,8 +666,28 @@ impl<'a> Session<'a> {
                 return Ok(AgentOutcome::Cancelled);
             }
 
+            if gen_result.stop_reason == StopReason::SchemaGuardAbort {
+                self.next_user_delta = format!(
+                    "{}{}",
+                    self.agent.template.format_turn(
+                        self.agent.template.user_role,
+                        "Stream aborted mid-turn: output drifted off required JSON schema. Output ONLY one valid JSON object with \"action\" and \"payload\"."
+                    ),
+                    self.agent.template.open_turn(self.agent.template.assistant_role)
+                );
+                continue;
+            }
+
             if gen_result.stop_reason == StopReason::MaxTokens {
-                return Err(anyhow!("Model output exceeded token budget mid-turn; cache desynchronized"));
+                self.next_user_delta = format!(
+                    "{}{}",
+                    self.agent.template.format_turn(
+                        self.agent.template.user_role,
+                        "Output exceeded max_tokens before completing JSON. Respond concisely in one valid JSON object."
+                    ),
+                    self.agent.template.open_turn(self.agent.template.assistant_role)
+                );
+                continue;
             }
 
             let decision = match parse_agent_decision(&gen_result.text) {
@@ -1229,11 +1285,15 @@ async fn main() -> Result<()> {
                     0.0,
                     serde_json::json!({}),
                 );
+                evr_engine::EvrUniversalEngine::publish_outcome(&evr_cfg, true);
                 println!("\n{ans}");
             }
             Ok(AgentOutcome::Cancelled) => println!("\n[Cancelled]"),
             Ok(AgentOutcome::NeedsClarification(q)) => println!("\n[Clarification]: {q}"),
-            Err(e) => eprintln!("\n[error] {e}"),
+            Err(e) => {
+                evr_engine::EvrUniversalEngine::publish_outcome(&evr_cfg, false);
+                eprintln!("\n[error] {e}");
+            }
         }
         println!("\x1b[38;5;244m[{}]\x1b[0m", evr_engine::EvrUniversalEngine::fetch_footer_summary(&evr_cfg));
     }
@@ -1581,6 +1641,82 @@ mod tests {
             let per_layer = d * h * d_head + 2 * d * n_kv * d_head + h * d_head * d + 3 * d * d_ff + 2 * d;
             let total = (if tied { v * d } else { 2 * v * d }) + l * per_layer + d;
             assert_eq!(total, tp["params"].as_i64().unwrap());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_stream_schema_guard_and_l0_memory() -> Result<()> {
+        // 1. Mid-stream schema guard catches prose drift & wrong JSON schema, allows valid JSON
+        assert_eq!(
+            evr_engine::check_stream_schema_guard(
+                "Sure! Let me explain in a long paragraph without any JSON object at all."
+            ),
+            Some("prose_without_json_object")
+        );
+        assert_eq!(
+            evr_engine::check_stream_schema_guard(
+                r#"{"unrelated_key": "value that is definitely longer than sixty-four bytes with no action"}"#
+            ),
+            Some("invalid_json_schema")
+        );
+        assert_eq!(
+            evr_engine::check_stream_schema_guard(
+                r#"{"action": "call_tool", "payload": {"name": "read_file", "arguments": {"path": "Cargo.toml"}}}"#
+            ),
+            None
+        );
+        assert_eq!(
+            evr_engine::check_stream_schema_guard(
+                "```json\n{\"action\": \"final_answer\", \"payload\": \"done\"}\n```"
+            ),
+            None
+        );
+
+        // 2. L0 .spark/memory.md loads regular files, caps length, and rejects symlinks
+        let td = tempfile::tempdir()?;
+        let spark_dir = td.path().join(".spark");
+        std::fs::create_dir_all(&spark_dir)?;
+        std::fs::write(spark_dir.join("memory.md"), "Always run cargo test before finishing.")?;
+        assert_eq!(
+            load_project_l0_memory(td.path()).as_deref(),
+            Some("Always run cargo test before finishing.")
+        );
+
+        let td2 = tempfile::tempdir()?;
+        let outside = td2.path().join("secret.md");
+        std::fs::write(&outside, "secret")?;
+        let spark_dir2 = td2.path().join(".spark");
+        std::fs::create_dir_all(&spark_dir2)?;
+        std::os::unix::fs::symlink(&outside, spark_dir2.join("memory.md"))?;
+        assert_eq!(load_project_l0_memory(td2.path()), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_schema_guard_abort_recovers_on_next_step() -> Result<()> {
+        let scripted = vec![
+            GenerationResult {
+                text: "Sure! Let me write an essay instead of JSON...".into(),
+                stop_reason: StopReason::SchemaGuardAbort,
+                prompt_tokens: 40,
+                generated_tokens: 12,
+            },
+            GenerationResult {
+                text: r#"{"action": "final_answer", "payload": "recovered cleanly"}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 55,
+                generated_tokens: 14,
+            },
+        ];
+        let (handle, _worker) = InferenceHandle::spawn(MockInferenceEngine::new(2048, scripted))?;
+        let agent = LocalSparkAgent::new(handle);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut session = agent.start("test recovery", cancel).await?;
+        let outcome = session.run_until_yield(4).await?;
+        match outcome {
+            AgentOutcome::Success(ans) => assert_eq!(ans, "recovered cleanly"),
+            other => panic!("expected Success after SchemaGuardAbort recovery, got {other:?}"),
         }
         Ok(())
     }

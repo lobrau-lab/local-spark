@@ -186,6 +186,28 @@ impl EvrUniversalEngine {
         }
     }
 
+    /// Publishes an outcome record to evrd's POST /v1/telemetry/outcomes (best-effort)
+    /// so evrd's ReliabilityDecomposition (R_task) populates automatically.
+    pub fn publish_outcome(cfg: &EvrUniversalConfig, success: bool) {
+        let url = format!("{}/v1/telemetry/outcomes", cfg.base_url.trim_end_matches('/'));
+        let mut req = ureq::post(&url).timeout(Duration::from_secs(2));
+        if let Some(tok) = &cfg.auth_token {
+            req = req.set("Authorization", &format!("Bearer {tok}"));
+        }
+        let body = json!({
+            "schema_version": "uai-1.0",
+            "owner_scope": cfg.owner_scope,
+            "trace_id": cfg.trace_id,
+            "task_id": cfg.task_id,
+            "attempt_id": cfg.attempt_id,
+            "agent": cfg.agent_name,
+            "model": cfg.model,
+            "authorized": true,
+            "success": success,
+        });
+        let _ = req.send_json(body);
+    }
+
     /// Queries GET /v1/models from evrd for interactive `/models` inspection.
     pub fn list_models(cfg: &EvrUniversalConfig) -> Result<Vec<String>> {
         let url = format!("{}/v1/models", cfg.base_url.trim_end_matches('/'));
@@ -258,7 +280,12 @@ impl EvrUniversalEngine {
             .map(|v| format!("{v:.3}"))
             .unwrap_or_else(|| "--".to_string());
         let honesty = scores
-            .and_then(|s| s.get("total_points"))
+            .and_then(|s| {
+                s.get("overall")
+                    .and_then(|o| o.get("honesty_points"))
+                    .or_else(|| s.get("honesty_points"))
+                    .or_else(|| s.get("total_points"))
+            })
             .and_then(|v| v.as_i64())
             .map(|v| format!("{v:+}"))
             .unwrap_or_else(|| "--".to_string());
@@ -442,74 +469,157 @@ impl InferenceEngine for EvrUniversalEngine {
             "top_k": sampling.top_k,
             "repetition_penalty": sampling.repeat_penalty,
             "max_tokens": self.cfg.max_tokens,
-            "stream": false,
+            "stream": true,
         });
 
-        let resp: ChatCompletionResp = req
+        let resp = req
+            .set("Accept", "text/event-stream")
             .send_json(payload)
-            .map_err(|e| anyhow!("EVR-Universe /v1/chat/completions error: {e}"))?
-            .into_json()
-            .context("Failed to decode EVR-Universe chat response JSON")?;
+            .map_err(|e| anyhow!("EVR-Universe /v1/chat/completions error: {e}"))?;
 
-        let choice = resp
-            .choices
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow!("EVR-Universe returned empty choices"))?;
+        let content_type = resp.content_type().to_ascii_lowercase();
+        let mut content_text = String::new();
+        let mut assembled_tool_name = String::new();
+        let mut assembled_tool_args = String::new();
+        let mut finish_reason: Option<String> = None;
+        let mut prompt_tokens = 0usize;
+        let mut generated_tokens = 0usize;
+        let mut schema_aborted = false;
 
-        let stop_reason = match choice.finish_reason.as_deref() {
-            Some("length") => StopReason::MaxTokens,
-            _ => StopReason::EndOfTurn,
-        };
-
-        let prompt_tokens = resp
-            .usage
-            .as_ref()
-            .and_then(|u| u.prompt_tokens)
-            .unwrap_or(0);
-        let generated_tokens = resp
-            .usage
-            .as_ref()
-            .and_then(|u| u.completion_tokens)
-            .unwrap_or(0);
-
-        let mut content_text = choice.message.content.clone().unwrap_or_default();
-        if content_text.trim().is_empty() {
-            if let Some(tcs) = &choice.message.tool_calls {
-                if let Some(first) = tcs.first() {
-                    let fname = first
-                        .get("function")
-                        .and_then(|f| f.get("name"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let raw_args = first
-                        .get("function")
-                        .and_then(|f| f.get("arguments"));
-                    let parsed_args: Value = match raw_args {
-                        Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
-                        Some(v) => v.clone(),
-                        None => json!({}),
-                    };
-                    if !fname.is_empty() {
-                        content_text = json!({
-                            "action": "call_tool",
-                            "payload": {
-                                "name": fname,
-                                "arguments": parsed_args,
+        if content_type.contains("text/event-stream") {
+            use std::io::{BufRead, BufReader};
+            let reader = BufReader::new(resp.into_reader());
+            for line_res in reader.lines() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(GenerationResult {
+                        text: content_text,
+                        stop_reason: StopReason::Cancelled,
+                        prompt_tokens,
+                        generated_tokens,
+                    });
+                }
+                let Ok(line) = line_res else { break };
+                let trimmed = line.trim();
+                let Some(data) = trimmed.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data.is_empty() || data == "[DONE]" {
+                    continue;
+                }
+                let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
+                if let Some(u) = chunk.get("usage") {
+                    if let Some(pt) = u.get("prompt_tokens").and_then(|v| v.as_u64()) {
+                        prompt_tokens = pt as usize;
+                    }
+                    if let Some(ct) = u.get("completion_tokens").and_then(|v| v.as_u64()) {
+                        generated_tokens = ct as usize;
+                    }
+                }
+                if let Some(choice) = chunk.get("choices").and_then(|c| c.as_array()).and_then(|a| a.first()) {
+                    if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
+                        if !fr.is_empty() {
+                            finish_reason = Some(fr.to_string());
+                        }
+                    }
+                    if let Some(delta) = choice.get("delta") {
+                        if let Some(dc) = delta.get("content").and_then(|v| v.as_str()) {
+                            content_text.push_str(dc);
+                            generated_tokens = generated_tokens.saturating_add(1);
+                            // OMP-style mid-stream schema guard: abort early if model drifts off JSON contract.
+                            if assembled_tool_name.is_empty() && check_stream_schema_guard(&content_text).is_some() {
+                                schema_aborted = true;
+                                break;
                             }
-                        })
-                        .to_string();
+                        }
+                        if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                            if let Some(first) = tcs.first() {
+                                if let Some(fn_obj) = first.get("function") {
+                                    if let Some(n) = fn_obj.get("name").and_then(|v| v.as_str()) {
+                                        assembled_tool_name.push_str(n);
+                                    }
+                                    if let Some(a) = fn_obj.get("arguments").and_then(|v| v.as_str()) {
+                                        assembled_tool_args.push_str(a);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if content_text.trim().is_empty() && !assembled_tool_name.is_empty() {
+                let parsed_args: Value =
+                    serde_json::from_str(&assembled_tool_args).unwrap_or_else(|_| json!({}));
+                content_text = json!({
+                    "action": "call_tool",
+                    "payload": {
+                        "name": assembled_tool_name,
+                        "arguments": parsed_args,
+                    }
+                })
+                .to_string();
+            }
+        } else {
+            let parsed: ChatCompletionResp = resp
+                .into_json()
+                .context("Failed to decode EVR-Universe chat response JSON")?;
+            let choice = parsed
+                .choices
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow!("EVR-Universe returned empty choices"))?;
+            finish_reason = choice.finish_reason;
+            prompt_tokens = parsed.usage.as_ref().and_then(|u| u.prompt_tokens).unwrap_or(0);
+            generated_tokens = parsed.usage.as_ref().and_then(|u| u.completion_tokens).unwrap_or(0);
+            content_text = choice.message.content.clone().unwrap_or_default();
+            if content_text.trim().is_empty() {
+                if let Some(tcs) = &choice.message.tool_calls {
+                    if let Some(first) = tcs.first() {
+                        let fname = first
+                            .get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let raw_args = first.get("function").and_then(|f| f.get("arguments"));
+                        let parsed_args: Value = match raw_args {
+                            Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
+                            Some(v) => v.clone(),
+                            None => json!({}),
+                        };
+                        if !fname.is_empty() {
+                            content_text = json!({
+                                "action": "call_tool",
+                                "payload": {
+                                    "name": fname,
+                                    "arguments": parsed_args,
+                                }
+                            })
+                            .to_string();
+                        }
                     }
                 }
             }
         }
 
+        let stop_reason = if schema_aborted {
+            StopReason::SchemaGuardAbort
+        } else {
+            match finish_reason.as_deref() {
+                Some("length") => StopReason::MaxTokens,
+                _ => StopReason::EndOfTurn,
+            }
+        };
+
         self.n_past = prompt_tokens + generated_tokens;
-        self.messages.push(ChatMessage {
-            role: "assistant".to_string(),
-            content: Some(content_text.clone()),
-            tool_calls: None,
-        });
+        if !schema_aborted {
+            self.messages.push(ChatMessage {
+                role: "assistant".to_string(),
+                content: Some(content_text.clone()),
+                tool_calls: None,
+            });
+        }
 
         Ok(GenerationResult {
             text: content_text,
@@ -531,4 +641,23 @@ impl InferenceEngine for EvrUniversalEngine {
     fn n_past(&self) -> usize {
         self.n_past
     }
+}
+
+/// OMP-style mid-stream schema guard: inspects streamed text incrementally and
+/// returns an abort reason as soon as the model clearly drifts off the closed
+/// `AgentDecision` JSON contract, saving wasted generation tokens.
+pub fn check_stream_schema_guard(accumulated: &str) -> Option<&'static str> {
+    let mut s = accumulated.trim_start();
+    if let Some(rest) = s.strip_prefix("```json") {
+        s = rest.trim_start();
+    } else if let Some(rest) = s.strip_prefix("```") {
+        s = rest.trim_start();
+    }
+    if s.len() >= 48 && !s.contains('{') {
+        return Some("prose_without_json_object");
+    }
+    if s.starts_with('{') && s.len() >= 64 && !s.contains("\"action\"") && !s.contains("\"tool\"") {
+        return Some("invalid_json_schema");
+    }
+    None
 }
