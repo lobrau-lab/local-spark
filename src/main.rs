@@ -668,8 +668,8 @@ impl<'a> Session<'a> {
                         .clone()
                         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-                    // Pre-check run_command policy BEFORE approval/spawn so unauthorized
-                    // commands emit `tool.invoked {status: "blocked"}` alone (UAI_SPEC §8 Lock #1).
+                    // Pre-check run_command policy BEFORE approval/spawn using uniform lifecycle:
+                    // tool.invoked {status: "requested"} -> tool.completed {termination_reason: "blocked", ...}.
                     if tool_call.name == "run_command" {
                         if let Some(argv_val) = tool_call.arguments.get("argv").and_then(|v| v.as_array()) {
                             let argv: Vec<String> = argv_val
@@ -683,14 +683,36 @@ impl<'a> Session<'a> {
                                         cfg,
                                         "tool.invoked",
                                         "run_command",
-                                        "blocked",
+                                        "requested",
                                         Some("run_command"),
-                                        t_start.elapsed().as_secs_f64() * 1000.0,
+                                        0.0,
                                         serde_json::json!({
                                             "tool_class": pol.tool_class,
                                             "verifier_role": false,
+                                        }),
+                                    );
+                                    evr_engine::EvrUniversalEngine::publish_event(
+                                        cfg,
+                                        "tool.completed",
+                                        "run_command",
+                                        "blocked",
+                                        Some("run_command"),
+                                        0.0,
+                                        serde_json::json!({
+                                            "tool_class": pol.tool_class,
+                                            "verifier_role": false,
+                                            "exit_code": serde_json::Value::Null,
+                                            "signal": serde_json::Value::Null,
                                             "termination_reason": "blocked",
+                                            "duration_ms": 0,
+                                            "stdout_bytes_captured": 0,
+                                            "stdout_bytes_seen": 0,
+                                            "stderr_bytes_captured": 0,
+                                            "stderr_bytes_seen": 0,
+                                            "truncated": false,
+                                            "success": false,
                                             "reason": pol.reason,
+                                            "redaction_applied": true,
                                         }),
                                     );
                                 }
@@ -725,7 +747,7 @@ impl<'a> Session<'a> {
                             cfg,
                             "tool.invoked",
                             &tool_call.name,
-                            "started",
+                            "requested",
                             Some(&tool_call.name),
                             0.0,
                             serde_json::json!({
@@ -748,15 +770,26 @@ impl<'a> Session<'a> {
                                     if let Some(cfg) = &self.agent.evr_cfg {
                                         evr_engine::EvrUniversalEngine::publish_event(
                                             cfg,
-                                            "tool.invoked",
+                                            "tool.completed",
                                             &tool_call.name,
                                             "blocked",
                                             Some(&tool_call.name),
-                                            t_start.elapsed().as_secs_f64() * 1000.0,
+                                            0.0,
                                             serde_json::json!({
                                                 "tool_class": tool_class,
+                                                "verifier_role": false,
+                                                "exit_code": serde_json::Value::Null,
+                                                "signal": serde_json::Value::Null,
                                                 "termination_reason": "blocked",
+                                                "duration_ms": 0,
+                                                "stdout_bytes_captured": 0,
+                                                "stdout_bytes_seen": 0,
+                                                "stderr_bytes_captured": 0,
+                                                "stderr_bytes_seen": 0,
+                                                "truncated": false,
+                                                "success": false,
                                                 "reason": "operator_rejected",
+                                                "redaction_applied": true,
                                             }),
                                         );
                                     }
@@ -1272,6 +1305,60 @@ mod tests {
         let j = meta.to_completed_metadata();
         assert!(j.get("stdout").is_none() && j.get("stderr").is_none() && j.get("output").is_none());
         assert_eq!(j["exit_code"], 0);
+
+        // Stale expected_sha256 must be rejected
+        let stale = editor
+            .execute(serde_json::json!({
+                "path": "sample.py",
+                "old_string": "return a + b",
+                "new_string": "return a * b",
+                "expected_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+            }))
+            .await;
+        assert!(stale.is_err(), "stale expected_sha256 must fail");
+
+        // Ambiguous match must be rejected
+        std::fs::write(&fpath, "x = 1\nx = 1\n")?;
+        let ambig = editor
+            .execute(serde_json::json!({
+                "path": "sample.py",
+                "old_string": "x = 1",
+                "new_string": "x = 2"
+            }))
+            .await;
+        assert!(ambig.is_err(), "ambiguous old_string must fail");
+
+        // Non-existent new file artifact_refs canonicalizes parent + leaf
+        let new_ref = sandbox_cmd::canonicalize_artifact_ref(&canon_ws, "./new_mod.py");
+        assert_eq!(new_ref, "new_mod.py");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_run_command_timeout_kills_process_group_promptly() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon_ws = ws.path().canonicalize()?;
+        let sleeper = canon_ws.join("sleep_child.py");
+        std::fs::write(
+            &sleeper,
+            "import subprocess, time\nsubprocess.Popen(['sleep', '30'])\ntime.sleep(30)\n",
+        )?;
+        let started = std::time::Instant::now();
+        let meta = sandbox_cmd::execute_confined_command(
+            &["python3".into(), "sleep_child.py".into()],
+            &canon_ws,
+            1,
+            false,
+        )
+        .await?;
+        assert!(meta.timed_out);
+        assert_eq!(meta.termination_reason, "timeout");
+        assert_eq!(meta.exit_code, None);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "process-group killpg should return promptly, took {:?}",
+            started.elapsed()
+        );
         Ok(())
     }
 }
