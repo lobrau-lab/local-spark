@@ -1021,68 +1021,193 @@ impl InferenceEngine for MockInferenceEngine {
 // 8. Application Entrypoint
 // ==========================================
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let workspace = std::env::current_dir()?;
-    let sandbox = Arc::new(PathSandbox::new(&workspace)?);
-
-    let evr_cfg = evr_engine::EvrUniversalConfig::default();
+fn build_agent_for_config(
+    evr_cfg: &evr_engine::EvrUniversalConfig,
+    sandbox: &Arc<PathSandbox>,
+    canon_ws: &PathBuf,
+    use_os_sandbox: bool,
+) -> Result<(LocalSparkAgent, std::thread::JoinHandle<()>)> {
     let engine = evr_engine::EvrUniversalEngine::new(evr_cfg.clone());
-    let (inference, _worker) = InferenceHandle::spawn(engine)?;
+    let (inference, worker) = InferenceHandle::spawn(engine)?;
     let mut agent = LocalSparkAgent::new(inference);
-    let canon_ws = workspace.canonicalize()?;
     agent.set_telemetry_config(evr_cfg.clone(), canon_ws.clone());
-
-    let use_os_sandbox = std::env::var("SPARK_OS_SANDBOX").map(|v| v != "0").unwrap_or(true);
     agent.register_tool(Box::new(ScopedReadFile::new(sandbox.clone())));
     agent.register_tool(Box::new(ScopedWriteFile::new(sandbox.clone())));
     agent.register_tool(Box::new(sandbox_cmd::ScopedEditFile::new(sandbox.clone(), canon_ws.clone())));
     agent.register_tool(Box::new(sandbox_cmd::ScopedListDir::new(canon_ws.clone())));
     agent.register_tool(Box::new(sandbox_cmd::ScopedGrep::new(canon_ws.clone())));
     agent.register_tool(Box::new(sandbox_cmd::ScopedRunCommand::new(canon_ws.clone(), use_os_sandbox)));
+    Ok((agent, worker))
+}
 
-    let goal = std::env::args()
-        .skip(1)
-        .collect::<Vec<_>>()
-        .join(" ");
-    let goal = if goal.is_empty() {
-        "Check workspace status and report readiness.".to_string()
-    } else {
-        goal
-    };
+#[tokio::main]
+async fn main() -> Result<()> {
+    let workspace = std::env::current_dir()?;
+    let canon_ws = workspace.canonicalize()?;
+    let sandbox = Arc::new(PathSandbox::new(&canon_ws)?);
+    let use_os_sandbox = std::env::var("SPARK_OS_SANDBOX").map(|v| v != "0").unwrap_or(true);
 
-    evr_engine::EvrUniversalEngine::publish_event(
-        &evr_cfg,
-        "task.started",
-        "spark_session",
-        "started",
-        None,
-        0.0,
-        serde_json::json!({"workspace": workspace.display().to_string()}),
-    );
+    let mut evr_cfg = evr_engine::EvrUniversalConfig::default();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let force_repl = raw_args.is_empty() || (raw_args.len() == 1 && raw_args[0] == "--repl");
 
-    let cancel = Arc::new(AtomicBool::new(false));
-    let mut session = agent.start(&goal, cancel).await?;
-
-    match session.run_until_yield(10).await? {
-        AgentOutcome::NeedsClarification(q) => {
-            println!("[Clarification]: {q}");
+    if !force_repl {
+        let goal = raw_args.join(" ");
+        let (agent, _worker) = build_agent_for_config(&evr_cfg, &sandbox, &canon_ws, use_os_sandbox)?;
+        evr_engine::EvrUniversalEngine::publish_event(
+            &evr_cfg,
+            "task.started",
+            "spark_session",
+            "started",
+            None,
+            0.0,
+            serde_json::json!({"workspace": canon_ws.display().to_string()}),
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut session = agent.start(&goal, cancel).await?;
+        match session.run_until_yield(10).await? {
+            AgentOutcome::NeedsClarification(q) => println!("[Clarification]: {q}"),
+            AgentOutcome::Success(ans) => {
+                evr_engine::EvrUniversalEngine::publish_event(
+                    &evr_cfg,
+                    "task.completed",
+                    "spark_session",
+                    "success",
+                    None,
+                    0.0,
+                    serde_json::json!({}),
+                );
+                println!("[Success]: {ans}");
+            }
+            AgentOutcome::Cancelled => println!("[Cancelled]"),
         }
-        AgentOutcome::Success(ans) => {
-            evr_engine::EvrUniversalEngine::publish_event(
-                &evr_cfg,
-                "task.completed",
-                "spark_session",
-                "success",
-                None,
-                0.0,
-                serde_json::json!({}),
-            );
-            println!("[Success]: {ans}");
-        }
-        AgentOutcome::Cancelled => println!("[Cancelled]"),
+        return Ok(());
     }
 
+    // Interactive daily-driver `spark` REPL
+    let (mut agent, mut _worker) = build_agent_for_config(&evr_cfg, &sandbox, &canon_ws, use_os_sandbox)?;
+    println!("⚡ Local Spark REPL (EVR-Universe) — workspace: {}", canon_ws.display());
+    println!("   model={} | session={} | trace={}", evr_cfg.model, evr_cfg.session_id, evr_cfg.trace_id);
+    println!("   commands: /help  /models  /model <id>  /status  /trace  /quit");
+
+    let mut task_counter: u64 = 0;
+    loop {
+        print!("\nspark> ");
+        io::stdout().flush()?;
+        let mut line = String::new();
+        let n = io::stdin().read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "/quit" || trimmed == "/exit" {
+            println!("bye.");
+            break;
+        }
+        if trimmed == "/help" {
+            println!("  /models       List models registered in evrd");
+            println!("  /model <id>   Switch active model on evrd");
+            println!("  /status       Show live evrd telemetry footer");
+            println!("  /trace        Show current trace_id & replay URL");
+            println!("  /quit         Exit spark REPL");
+            continue;
+        }
+        if trimmed == "/status" {
+            println!("  [evrd] {}", evr_engine::EvrUniversalEngine::fetch_footer_summary(&evr_cfg));
+            continue;
+        }
+        if trimmed == "/trace" {
+            println!("  trace_id: {}", evr_cfg.trace_id);
+            println!("  replay:   {}/v1/telemetry/traces/{}", evr_cfg.base_url.trim_end_matches('/'), evr_cfg.trace_id);
+            continue;
+        }
+        if trimmed == "/models" {
+            match evr_engine::EvrUniversalEngine::list_models(&evr_cfg) {
+                Ok(models) => {
+                    for m in models {
+                        let mark = if m == evr_cfg.model { "*" } else { " " };
+                        println!("  {mark} {m}");
+                    }
+                }
+                Err(e) => eprintln!("  [error] {e}"),
+            }
+            continue;
+        }
+        if let Some(new_model) = trimmed.strip_prefix("/model ") {
+            let m = new_model.trim();
+            if m.is_empty() {
+                println!("  usage: /model <model_id>");
+                continue;
+            }
+            evr_cfg.model = m.to_string();
+            match build_agent_for_config(&evr_cfg, &sandbox, &canon_ws, use_os_sandbox) {
+                Ok((new_agent, new_worker)) => {
+                    agent = new_agent;
+                    _worker = new_worker;
+                    println!("  switched model -> {}", evr_cfg.model);
+                }
+                Err(e) => eprintln!("  [error] failed to switch model: {e}"),
+            }
+            continue;
+        }
+
+        task_counter += 1;
+        evr_cfg.task_id = format!("{}_t{}", evr_cfg.session_id, task_counter);
+        agent.set_telemetry_config(evr_cfg.clone(), canon_ws.clone());
+        evr_engine::EvrUniversalEngine::publish_event(
+            &evr_cfg,
+            "task.started",
+            "spark_repl_task",
+            "started",
+            None,
+            0.0,
+            serde_json::json!({"workspace": canon_ws.display().to_string()}),
+        );
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut session = match agent.start(trimmed, cancel).await {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[error] {e}");
+                continue;
+            }
+        };
+
+        let mut outcome = session.run_until_yield(10).await;
+        while let Ok(AgentOutcome::NeedsClarification(q)) = outcome {
+            println!("\n[spark asks]: {q}");
+            print!("answer> ");
+            io::stdout().flush()?;
+            let mut ans = String::new();
+            if io::stdin().read_line(&mut ans)? == 0 {
+                outcome = Ok(AgentOutcome::Cancelled);
+                break;
+            }
+            outcome = session.resume(ans.trim(), 10).await;
+        }
+
+        match outcome {
+            Ok(AgentOutcome::Success(ans)) => {
+                evr_engine::EvrUniversalEngine::publish_event(
+                    &evr_cfg,
+                    "task.completed",
+                    "spark_repl_task",
+                    "success",
+                    None,
+                    0.0,
+                    serde_json::json!({}),
+                );
+                println!("\n{ans}");
+            }
+            Ok(AgentOutcome::Cancelled) => println!("\n[Cancelled]"),
+            Ok(AgentOutcome::NeedsClarification(q)) => println!("\n[Clarification]: {q}"),
+            Err(e) => eprintln!("\n[error] {e}"),
+        }
+        println!("[{}]", evr_engine::EvrUniversalEngine::fetch_footer_summary(&evr_cfg));
+    }
     Ok(())
 }
 

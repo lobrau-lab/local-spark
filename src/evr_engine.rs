@@ -171,7 +171,69 @@ impl EvrUniversalEngine {
             "latency_ms": latency_ms,
             "metadata": metadata,
         });
-        let _ = req.send_json(body);
+        if req.send_json(body.clone()).is_err() {
+            // Bounded durable outbox fallback so temporary evrd outages never silently drop events.
+            if let Ok(home) = std::env::var("HOME") {
+                let outbox = PathBuf::from(home).join(".evr").join("telemetry").join("spark_outbox.jsonl");
+                if let Some(parent) = outbox.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&outbox) {
+                    use std::io::Write as _;
+                    let _ = writeln!(f, "{}", body);
+                }
+            }
+        }
+    }
+
+    /// Queries GET /v1/models from evrd for interactive `/models` inspection.
+    pub fn list_models(cfg: &EvrUniversalConfig) -> Result<Vec<String>> {
+        let url = format!("{}/v1/models", cfg.base_url.trim_end_matches('/'));
+        let mut req = ureq::get(&url).timeout(Duration::from_secs(3));
+        if let Some(tok) = &cfg.auth_token {
+            req = req.set("Authorization", &format!("Bearer {tok}"));
+        }
+        let val: Value = req.call()?.into_json()?;
+        let mut out = Vec::new();
+        if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                    out.push(id.to_string());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Pulls a compact one-line operational footer from evrd's GET /v1/numops/snapshot.
+    pub fn fetch_footer_summary(cfg: &EvrUniversalConfig) -> String {
+        let url = format!("{}/v1/numops/snapshot", cfg.base_url.trim_end_matches('/'));
+        let mut req = ureq::get(&url).timeout(Duration::from_secs(2));
+        if let Some(tok) = &cfg.auth_token {
+            req = req.set("Authorization", &format!("Bearer {tok}"));
+        }
+        let Ok(resp) = req.call() else {
+            return format!("{} | evrd: unreachable | trace={}", cfg.model, &cfg.trace_id[..8]);
+        };
+        let Ok(val) = resp.into_json::<Value>() else {
+            return format!("{} | evrd: ok | trace={}", cfg.model, &cfg.trace_id[..8]);
+        };
+        let inf = val.get("inference");
+        let tps = inf
+            .and_then(|i| i.get("tokens_per_sec"))
+            .and_then(|v| v.as_f64())
+            .map(|v| format!("{v:.1} tok/s"))
+            .unwrap_or_else(|| "-- tok/s".to_string());
+        let in_tok = inf.and_then(|i| i.get("total_input_tokens")).and_then(|v| v.as_u64()).unwrap_or(0);
+        let out_tok = inf.and_then(|i| i.get("total_output_tokens")).and_then(|v| v.as_u64()).unwrap_or(0);
+        format!(
+            "{} | {} | {} in / {} out | trace={}",
+            cfg.model,
+            tps,
+            in_tok,
+            out_tok,
+            &cfg.trace_id[..8]
+        )
     }
 
     /// Parses `<|im_start|>role\ncontent<|im_end|>` segments from the session delta into OpenAI messages.
