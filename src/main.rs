@@ -1486,4 +1486,68 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn test_uai_math_vectors_parity_rust() -> Result<()> {
+        let raw = std::fs::read_to_string("/Users/tk/projects/evr-universe/docs/uai_math_vectors.json")?;
+        let vec: serde_json::Value = serde_json::from_str(&raw)?;
+
+        // 1. SplitMix64 exact u64 parity
+        fn splitmix64_next(state: &mut u64) -> u64 {
+            *state = state.wrapping_add(0x9E3779B97F4A7C15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+            z ^ (z >> 31)
+        }
+        let mut s0: u64 = 0;
+        for item in vec["splitmix64"]["seed_0_u64"].as_array().unwrap() {
+            assert_eq!(splitmix64_next(&mut s0), item.as_u64().unwrap());
+        }
+        let mut s7: u64 = 7;
+        for item in vec["splitmix64"]["seed_7_u64"].as_array().unwrap() {
+            assert_eq!(splitmix64_next(&mut s7), item.as_u64().unwrap());
+        }
+
+        // 2. Canonical subseed parity using pure-Rust FIPS 180-4 SHA-256
+        for ss in vec["splitmix64"]["subseeds"].as_array().unwrap() {
+            let master = ss["master"].as_u64().unwrap();
+            let domain = ss["domain"].as_str().unwrap();
+            let index = ss["index"].as_i64().unwrap();
+            let canon = serde_json::to_string(&serde_json::json!([master, domain, index]))?;
+            let hex = sandbox_cmd::sha256_hex(canon.as_bytes());
+            let mut bytes = [0u8; 8];
+            for i in 0..8 {
+                bytes[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)?;
+            }
+            assert_eq!(u64::from_le_bytes(bytes), ss["u64"].as_u64().unwrap());
+        }
+
+        // 3. Outcome ID parity
+        for oc in vec["outcome_id"].as_array().unwrap() {
+            let canon = serde_json::to_string(&serde_json::json!([
+                oc["trace_id"].as_str().unwrap(),
+                oc["task_id"].as_str().unwrap(),
+                oc["attempt_id"].as_i64().unwrap(),
+            ]))?;
+            let hex = sandbox_cmd::sha256_hex(canon.as_bytes());
+            assert_eq!(&hex[..32], oc["outcome_id"].as_str().unwrap());
+        }
+
+        // 4. Exact Transformer params + GQA KV bytes
+        for tp in vec["transformer_params"].as_array().unwrap() {
+            let d = tp["d"].as_i64().unwrap();
+            let l = tp["L"].as_i64().unwrap();
+            let h = tp["h"].as_i64().unwrap();
+            let n_kv = tp["n_kv"].as_i64().unwrap();
+            let d_ff = tp["d_ff"].as_i64().unwrap();
+            let v = tp["V"].as_i64().unwrap();
+            let tied = tp["tied"].as_bool().unwrap();
+            let d_head = d / h;
+            let per_layer = d * h * d_head + 2 * d * n_kv * d_head + h * d_head * d + 3 * d * d_ff + 2 * d;
+            let total = (if tied { v * d } else { 2 * v * d }) + l * per_layer + d;
+            assert_eq!(total, tp["params"].as_i64().unwrap());
+        }
+        Ok(())
+    }
 }
