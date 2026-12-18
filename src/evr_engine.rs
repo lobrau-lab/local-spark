@@ -91,7 +91,10 @@ impl Default for EvrUniversalConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ChatMessage {
     role: String,
-    content: String,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<Vec<Value>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -191,7 +194,8 @@ impl EvrUniversalEngine {
                     };
                     self.messages.push(ChatMessage {
                         role: mapped_role.to_string(),
-                        content: content.to_string(),
+                        content: Some(content.to_string()),
+                        tool_calls: None,
                     });
                     parsed_any = true;
                 }
@@ -203,7 +207,8 @@ impl EvrUniversalEngine {
         if !parsed_any && !delta.trim().is_empty() {
             self.messages.push(ChatMessage {
                 role: "user".to_string(),
-                content: delta.trim().to_string(),
+                content: Some(delta.trim().to_string()),
+                tool_calls: None,
             });
         }
     }
@@ -293,14 +298,46 @@ impl InferenceEngine for EvrUniversalEngine {
             .and_then(|u| u.completion_tokens)
             .unwrap_or(0);
 
+        let mut content_text = choice.message.content.clone().unwrap_or_default();
+        if content_text.trim().is_empty() {
+            if let Some(tcs) = &choice.message.tool_calls {
+                if let Some(first) = tcs.first() {
+                    let fname = first
+                        .get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let raw_args = first
+                        .get("function")
+                        .and_then(|f| f.get("arguments"));
+                    let parsed_args: Value = match raw_args {
+                        Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
+                        Some(v) => v.clone(),
+                        None => json!({}),
+                    };
+                    if !fname.is_empty() {
+                        content_text = json!({
+                            "action": "call_tool",
+                            "payload": {
+                                "name": fname,
+                                "arguments": parsed_args,
+                            }
+                        })
+                        .to_string();
+                    }
+                }
+            }
+        }
+
         self.n_past = prompt_tokens + generated_tokens;
         self.messages.push(ChatMessage {
             role: "assistant".to_string(),
-            content: choice.message.content.clone(),
+            content: Some(content_text.clone()),
+            tool_calls: None,
         });
 
         Ok(GenerationResult {
-            text: choice.message.content,
+            text: content_text,
             stop_reason,
             prompt_tokens,
             generated_tokens,
