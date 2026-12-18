@@ -531,6 +531,7 @@ pub struct LocalSparkAgent {
     system_prompt: String,
     evr_cfg: Option<evr_engine::EvrUniversalConfig>,
     workspace_root: Option<PathBuf>,
+    conversation_started: AtomicBool,
 }
 
 const MAX_L0_MEMORY_BYTES: usize = 1200;
@@ -570,6 +571,7 @@ impl LocalSparkAgent {
             system_prompt: String::new(),
             evr_cfg: None,
             workspace_root: None,
+            conversation_started: AtomicBool::new(false),
         };
         agent.rebuild_system_prompt();
         agent
@@ -579,6 +581,11 @@ impl LocalSparkAgent {
         self.evr_cfg = Some(cfg);
         self.workspace_root = Some(workspace_root);
         self.rebuild_system_prompt();
+    }
+
+    /// Updates per-task telemetry correlation without altering the static system/L0 prefix.
+    pub fn update_task_config(&mut self, cfg: evr_engine::EvrUniversalConfig) {
+        self.evr_cfg = Some(cfg);
     }
 
     pub fn set_sampling_config(&mut self, config: SamplingConfig) {
@@ -620,6 +627,7 @@ impl LocalSparkAgent {
     ) -> Result<Session<'a>> {
         let lease = self.inference.acquire_lease().await?;
         self.inference.reset().await.context("Failed to reset inference engine")?;
+        self.conversation_started.store(true, Ordering::SeqCst);
 
         let initial_delta = format!(
             "{}{}{}",
@@ -633,7 +641,53 @@ impl LocalSparkAgent {
             _lease: lease,
             cancel,
             next_user_delta: initial_delta,
+            last_verifier_outcome: None,
+            last_verifier_name: None,
         })
+    }
+
+    /// Layer-1 multi-turn continuity for interactive REPL: does NOT call `inference.reset()`
+    /// between prompts, keeping the static system + L0 `.spark/memory.md` prefix byte-identical
+    /// so `evrd` KV cache stays warm while sliding-window history bounds token/char growth.
+    pub async fn continue_turn<'a>(
+        &'a self,
+        goal: &str,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Session<'a>> {
+        let lease = self.inference.acquire_lease().await?;
+        let first_turn = !self.conversation_started.swap(true, Ordering::SeqCst);
+
+        let delta = if first_turn {
+            format!(
+                "{}{}{}",
+                self.template.format_turn(self.template.system_role, &self.system_prompt),
+                self.template.format_turn(self.template.user_role, goal),
+                self.template.open_turn(self.template.assistant_role)
+            )
+        } else {
+            format!(
+                "{}{}",
+                self.template.format_turn(self.template.user_role, goal),
+                self.template.open_turn(self.template.assistant_role)
+            )
+        };
+
+        Ok(Session {
+            agent: self,
+            _lease: lease,
+            cancel,
+            next_user_delta: delta,
+            last_verifier_outcome: None,
+            last_verifier_name: None,
+        })
+    }
+
+    /// Explicitly clears multi-turn conversation history (e.g., REPL `/reset`).
+    pub async fn reset_conversation(&self) -> Result<()> {
+        let _lease = self.inference.acquire_lease().await?;
+        self.inference.reset().await.context("Failed to reset inference engine")?;
+        self.conversation_started.store(false, Ordering::SeqCst);
+        Ok(())
     }
 }
 
@@ -642,9 +696,20 @@ pub struct Session<'a> {
     _lease: SessionLease,
     cancel: Arc<AtomicBool>,
     next_user_delta: String,
+    last_verifier_outcome: Option<bool>,
+    last_verifier_name: Option<String>,
 }
 
 impl<'a> Session<'a> {
+    /// Returns `Some(true/false)` if a confined verifier ran after the last mutation,
+    /// or `None` when unverified (never silently coerced).
+    pub fn verified(&self) -> Option<bool> {
+        self.last_verifier_outcome
+    }
+
+    pub fn verifier_name(&self) -> Option<&str> {
+        self.last_verifier_name.as_deref()
+    }
     pub async fn run_until_yield(&mut self, max_iterations: usize) -> Result<AgentOutcome> {
         for _step in 1..=max_iterations {
             if self.cancel.load(Ordering::Relaxed) {
@@ -868,6 +933,10 @@ impl<'a> Session<'a> {
                                     match sandbox_cmd::execute_confined_command(&argv, &ws_root, timeout_secs, use_sandbox).await {
                                         Ok(meta) => {
                                             exec_ok = meta.success;
+                                            if meta.verifier_role {
+                                                self.last_verifier_outcome = meta.success;
+                                                self.last_verifier_name = Some(argv.join(" "));
+                                            }
                                             completed_meta = Some(meta.to_completed_metadata());
                                             meta.captured_output_for_model
                                         }
@@ -880,6 +949,10 @@ impl<'a> Session<'a> {
                                     match tool.execute(tool_call.arguments).await {
                                         Ok(res) => {
                                             exec_ok = Some(true);
+                                            if tool_class == "mutating" {
+                                                self.last_verifier_outcome = None;
+                                                self.last_verifier_name = None;
+                                            }
                                             res
                                         }
                                         Err(err) => {
@@ -1121,9 +1194,9 @@ async fn main() -> Result<()> {
         );
         let cancel = Arc::new(AtomicBool::new(false));
         let mut session = agent.start(&goal, cancel).await?;
-        match session.run_until_yield(10).await? {
-            AgentOutcome::NeedsClarification(q) => println!("[Clarification]: {q}"),
-            AgentOutcome::Success(ans) => {
+        match session.run_until_yield(10).await {
+            Ok(AgentOutcome::NeedsClarification(q)) => println!("[Clarification]: {q}"),
+            Ok(AgentOutcome::Success(ans)) => {
                 evr_engine::EvrUniversalEngine::publish_event(
                     &evr_cfg,
                     "task.completed",
@@ -1131,11 +1204,26 @@ async fn main() -> Result<()> {
                     "success",
                     None,
                     0.0,
-                    serde_json::json!({}),
+                    serde_json::json!({"verified": session.verified()}),
+                );
+                evr_engine::EvrUniversalEngine::publish_outcome(
+                    &evr_cfg,
+                    true,
+                    session.verified(),
+                    session.verifier_name(),
                 );
                 println!("[Success]: {ans}");
             }
-            AgentOutcome::Cancelled => println!("[Cancelled]"),
+            Ok(AgentOutcome::Cancelled) => println!("[Cancelled]"),
+            Err(e) => {
+                evr_engine::EvrUniversalEngine::publish_outcome(
+                    &evr_cfg,
+                    false,
+                    session.verified(),
+                    session.verifier_name(),
+                );
+                return Err(e);
+            }
         }
         return Ok(());
     }
@@ -1197,7 +1285,16 @@ async fn main() -> Result<()> {
             println!("  \x1b[38;5;214m/status\x1b[0m       Show live evrd telemetry snapshot");
             println!("  \x1b[38;5;214m/dock\x1b[0m         Toggle pinned live telemetry rail");
             println!("  \x1b[38;5;214m/trace\x1b[0m        Show current trace_id & replay URL");
+            println!("  \x1b[38;5;214m/reset\x1b[0m        Clear multi-turn conversation history");
             println!("  \x1b[38;5;214m/quit\x1b[0m         Exit spark REPL");
+            continue;
+        }
+        if trimmed == "/reset" {
+            if let Err(e) = agent.reset_conversation().await {
+                eprintln!("  [error] failed to reset conversation: {e}");
+            } else {
+                println!("  \x1b[38;5;214m[conversation history cleared]\x1b[0m");
+            }
             continue;
         }
         if trimmed == "/status" {
@@ -1241,7 +1338,7 @@ async fn main() -> Result<()> {
 
         task_counter += 1;
         evr_cfg.task_id = format!("{}_t{}", evr_cfg.session_id, task_counter);
-        agent.set_telemetry_config(evr_cfg.clone(), canon_ws.clone());
+        agent.update_task_config(evr_cfg.clone());
         evr_engine::EvrUniversalEngine::publish_event(
             &evr_cfg,
             "task.started",
@@ -1253,7 +1350,7 @@ async fn main() -> Result<()> {
         );
 
         let cancel = Arc::new(AtomicBool::new(false));
-        let mut session = match agent.start(trimmed, cancel).await {
+        let mut session = match agent.continue_turn(trimmed, cancel).await {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("[error] {e}");
@@ -1283,15 +1380,25 @@ async fn main() -> Result<()> {
                     "success",
                     None,
                     0.0,
-                    serde_json::json!({}),
+                    serde_json::json!({"verified": session.verified()}),
                 );
-                evr_engine::EvrUniversalEngine::publish_outcome(&evr_cfg, true);
+                evr_engine::EvrUniversalEngine::publish_outcome(
+                    &evr_cfg,
+                    true,
+                    session.verified(),
+                    session.verifier_name(),
+                );
                 println!("\n{ans}");
             }
             Ok(AgentOutcome::Cancelled) => println!("\n[Cancelled]"),
             Ok(AgentOutcome::NeedsClarification(q)) => println!("\n[Clarification]: {q}"),
             Err(e) => {
-                evr_engine::EvrUniversalEngine::publish_outcome(&evr_cfg, false);
+                evr_engine::EvrUniversalEngine::publish_outcome(
+                    &evr_cfg,
+                    false,
+                    session.verified(),
+                    session.verifier_name(),
+                );
                 eprintln!("\n[error] {e}");
             }
         }
@@ -1718,6 +1825,185 @@ mod tests {
             AgentOutcome::Success(ans) => assert_eq!(ans, "recovered cleanly"),
             other => panic!("expected Success after SchemaGuardAbort recovery, got {other:?}"),
         }
+        assert_eq!(session.verified(), None, "unverified session must stay None, never coerced");
+        Ok(())
+    }
+
+    #[test]
+    fn test_stream_schema_guard_closed_schema_and_action_variant() {
+        assert_eq!(
+            evr_engine::check_stream_schema_guard(r#"{"action": "think", "payload": "hmm"}"#),
+            Some("invalid_action_variant")
+        );
+        assert_eq!(
+            evr_engine::check_stream_schema_guard(
+                r#"{"action": "final_answer", "payload": "done", "extra": true}"#
+            ),
+            Some("closed_schema_violation")
+        );
+        assert_eq!(
+            evr_engine::check_stream_schema_guard(r#"{"action": "ask_user", "payload": "Clarify?"}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn test_outcome_payload_preserves_null_verified_and_trace_id() {
+        let cfg = evr_engine::EvrUniversalConfig::default();
+        let unverified = evr_engine::EvrUniversalEngine::build_outcome_payload(&cfg, true, None, None);
+        assert_eq!(unverified["trace_id"], cfg.trace_id);
+        assert_eq!(unverified["success"], true);
+        assert!(unverified["verified"].is_null(), "unverified must be JSON null, never coerced");
+        assert!(unverified.get("verifier").is_none());
+
+        let verified_ok = evr_engine::EvrUniversalEngine::build_outcome_payload(
+            &cfg,
+            true,
+            Some(true),
+            Some("python3 -m unittest"),
+        );
+        assert_eq!(verified_ok["verified"], true);
+        assert_eq!(verified_ok["verifier"], "python3 -m unittest");
+
+        let verified_fail = evr_engine::EvrUniversalEngine::build_outcome_payload(
+            &cfg,
+            false,
+            Some(false),
+            Some("cargo test"),
+        );
+        assert_eq!(verified_fail["verified"], false);
+        assert_eq!(verified_fail["verifier"], "cargo test");
+    }
+
+    #[test]
+    fn test_seatbelt_profile_iso_001_hardening() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let profile = sandbox_cmd::build_seatbelt_profile(ws.path());
+        assert!(profile.contains(r#"(param "JOB_TMPDIR")"#));
+        assert!(profile.contains("(allow file-read-metadata)"));
+        assert!(profile.contains(r#"(subpath "/System/Cryptexes")"#));
+        assert!(profile.contains(r#"(literal "/dev/null")"#));
+        assert!(profile.contains(r#"(literal "/dev/urandom")"#));
+        assert!(
+            !profile.contains("/private/var/folders"),
+            "Seatbelt profile must not contain global /private/var/folders wildcard"
+        );
+        assert!(
+            !profile.contains(r#"(subpath "/tmp")"#) && !profile.contains(r#"(subpath "/private/tmp")"#),
+            "Seatbelt profile must scope temp writes to JOB_TMPDIR only"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_env_scrubbing_env_001_deterministic_allowlist() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let allowlist = sandbox_cmd::confined_env_allowlist(tmp.path());
+        let keys: Vec<&str> = allowlist.iter().map(|(k, _)| *k).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "PATH",
+                "TMPDIR",
+                "PYTHONNOUSERSITE",
+                "PYTHONSAFEPATH",
+                "PYTHONDONTWRITEBYTECODE",
+            ]
+        );
+
+        // Verify live subprocess sees ONLY scrubbed allowlist and never inherits parent secrets.
+        let ws = tempfile::tempdir()?;
+        let canon_ws = ws.path().canonicalize()?;
+        let script = canon_ws.join("check_env.py");
+        std::fs::write(
+            &script,
+            "import json, os\nprint(json.dumps(dict(os.environ), sort_keys=True))\n",
+        )?;
+        std::env::set_var("SPARK_ENV_SCRUB_CANARY", "must_not_leak");
+        let meta = sandbox_cmd::execute_confined_command(
+            &["python3".into(), "check_env.py".into()],
+            &canon_ws,
+            10,
+            false,
+        )
+        .await?;
+        std::env::remove_var("SPARK_ENV_SCRUB_CANARY");
+
+        assert_eq!(meta.exit_code, Some(0));
+        let json_line = meta
+            .captured_output_for_model
+            .lines()
+            .find(|l| l.starts_with('{'))
+            .expect("expected JSON env dump line");
+        let env_map: serde_json::Value = serde_json::from_str(json_line)?;
+        assert!(
+            env_map.get("SPARK_ENV_SCRUB_CANARY").is_none(),
+            "parent secret env var leaked into confined command"
+        );
+        assert_eq!(env_map["PYTHONNOUSERSITE"], "1");
+        assert_eq!(env_map["PYTHONSAFEPATH"], "1");
+        assert_eq!(env_map["PYTHONDONTWRITEBYTECODE"], "1");
+        assert!(env_map["TMPDIR"].as_str().unwrap_or("").contains("spark_job_"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_layer1_multiturn_continuity_and_sliding_history() -> Result<()> {
+        // 1. continue_turn preserves conversation across REPL prompts without calling reset()
+        let scripted = vec![
+            GenerationResult {
+                text: r#"{"action": "final_answer", "payload": "turn 1 ok"}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 40,
+                generated_tokens: 10,
+            },
+            GenerationResult {
+                text: r#"{"action": "final_answer", "payload": "turn 2 ok"}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 55,
+                generated_tokens: 10,
+            },
+        ];
+        let (handle, _worker) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let agent = LocalSparkAgent::new(handle);
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let mut s1 = agent.continue_turn("First REPL prompt", cancel.clone()).await?;
+        assert_eq!(s1.run_until_yield(2).await?, AgentOutcome::Success("turn 1 ok".into()));
+        drop(s1);
+
+        // If continue_turn had called reset(), MockInferenceEngine would rewind current_step to 0
+        // and return "turn 1 ok" again instead of advancing to "turn 2 ok".
+        let mut s2 = agent.continue_turn("Second REPL prompt", cancel).await?;
+        assert_eq!(s2.run_until_yield(2).await?, AgentOutcome::Success("turn 2 ok".into()));
+
+        // 2. EvrUniversalEngine sliding history keeps index 0 (system + L0) byte-identical under ceiling
+        let mut cfg = evr_engine::EvrUniversalConfig::default();
+        cfg.max_history_chars = 160;
+        cfg.max_history_turns = 4;
+        let mut engine = evr_engine::EvrUniversalEngine::new(cfg);
+        let sys_l0 = "SYSTEM_PREFIX_L0_MEMORY";
+        engine.append_delta_messages(&format!(
+            "<|im_start|>system\n{sys_l0}<|im_end|>\n<|im_start|>user\nfirst_old_turn_padding_aaaaaaaaaaaaaaaaaaaaaaaaaa<|im_end|>\n"
+        ));
+        engine.append_delta_messages(
+            "<|im_start|>assistant\nold_reply_bbbbbbbbbbbbbbbbbbbbbbbbbb<|im_end|>\n",
+        );
+        engine.append_delta_messages(
+            "<|im_start|>user\nsecond_turn_cccccccccccccccccccccccccc<|im_end|>\n",
+        );
+        engine.append_delta_messages(
+            "<|im_start|>user\nlatest_turn_dddddddddddddddddddddddddd<|im_end|>\n",
+        );
+        let snap = engine.history_snapshot();
+        assert_eq!(snap[0], ("system".to_string(), sys_l0.to_string()));
+        let total_chars: usize = snap.iter().map(|(_, c)| c.len()).sum();
+        assert!(total_chars <= 160, "history exceeded char ceiling: {total_chars}");
+        assert!(snap.last().unwrap().1.contains("latest_turn"));
+        assert!(
+            !snap.iter().any(|(_, c)| c.contains("first_old_turn")),
+            "oldest turn should have been evicted"
+        );
         Ok(())
     }
 }

@@ -25,6 +25,8 @@ pub struct EvrUniversalConfig {
     pub n_ctx: usize,
     pub max_tokens: usize,
     pub timeout_secs: u64,
+    pub max_history_chars: usize,
+    pub max_history_turns: usize,
 }
 
 fn load_default_auth_token() -> Option<String> {
@@ -84,6 +86,8 @@ impl Default for EvrUniversalConfig {
             n_ctx: 16384,
             max_tokens: 1024,
             timeout_secs: 120,
+            max_history_chars: 32_000,
+            max_history_turns: 24,
         }
     }
 }
@@ -186,15 +190,15 @@ impl EvrUniversalEngine {
         }
     }
 
-    /// Publishes an outcome record to evrd's POST /v1/telemetry/outcomes (best-effort)
-    /// so evrd's ReliabilityDecomposition (R_task) populates automatically.
-    pub fn publish_outcome(cfg: &EvrUniversalConfig, success: bool) {
-        let url = format!("{}/v1/telemetry/outcomes", cfg.base_url.trim_end_matches('/'));
-        let mut req = ureq::post(&url).timeout(Duration::from_secs(2));
-        if let Some(tok) = &cfg.auth_token {
-            req = req.set("Authorization", &format!("Bearer {tok}"));
-        }
-        let body = json!({
+    /// Builds a UAI-1 outcome payload for POST /v1/telemetry/outcomes.
+    /// Preserves `verified = null` when no confined verifier ran (never coerces missing telemetry).
+    pub fn build_outcome_payload(
+        cfg: &EvrUniversalConfig,
+        success: bool,
+        verified: Option<bool>,
+        verifier: Option<&str>,
+    ) -> Value {
+        let mut body = json!({
             "schema_version": "uai-1.0",
             "owner_scope": cfg.owner_scope,
             "trace_id": cfg.trace_id,
@@ -204,7 +208,31 @@ impl EvrUniversalEngine {
             "model": cfg.model,
             "authorized": true,
             "success": success,
+            "verified": verified,
         });
+        if let Some(v) = verifier {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                body["verifier"] = json!(trimmed);
+            }
+        }
+        body
+    }
+
+    /// Publishes an outcome record to evrd's POST /v1/telemetry/outcomes (best-effort)
+    /// so evrd's ReliabilityDecomposition (R_task) populates automatically.
+    pub fn publish_outcome(
+        cfg: &EvrUniversalConfig,
+        success: bool,
+        verified: Option<bool>,
+        verifier: Option<&str>,
+    ) {
+        let url = format!("{}/v1/telemetry/outcomes", cfg.base_url.trim_end_matches('/'));
+        let mut req = ureq::post(&url).timeout(Duration::from_secs(2));
+        if let Some(tok) = &cfg.auth_token {
+            req = req.set("Authorization", &format!("Bearer {tok}"));
+        }
+        let body = Self::build_outcome_payload(cfg, success, verified, verifier);
         let _ = req.send_json(body);
     }
 
@@ -377,7 +405,7 @@ impl EvrUniversalEngine {
     }
 
     /// Parses `<|im_start|>role\ncontent<|im_end|>` segments from the session delta into OpenAI messages.
-    fn append_delta_messages(&mut self, delta: &str) {
+    pub fn append_delta_messages(&mut self, delta: &str) {
         let mut rest = delta;
         let mut parsed_any = false;
         while let Some(start_idx) = rest.find("<|im_start|>") {
@@ -413,6 +441,41 @@ impl EvrUniversalEngine {
                 tool_calls: None,
             });
         }
+        self.enforce_history_bounds();
+    }
+
+    /// Maintains a bounded sliding turn history while keeping the leading system/L0 prefix
+    /// at index 0 byte-identical so `evrd` KV cache stays warm across REPL turns.
+    pub fn enforce_history_bounds(&mut self) {
+        let has_system_prefix = self
+            .messages
+            .first()
+            .map(|m| m.role == "system")
+            .unwrap_or(false);
+        let evict_idx = if has_system_prefix { 1 } else { 0 };
+        let min_len = evict_idx + 1; // Always preserve system prefix + latest message.
+        let max_messages = self.cfg.max_history_turns.saturating_add(evict_idx);
+
+        let mut total_chars: usize = self
+            .messages
+            .iter()
+            .map(|m| m.content.as_deref().map_or(0, str::len))
+            .sum();
+
+        while self.messages.len() > min_len
+            && (self.messages.len() > max_messages || total_chars > self.cfg.max_history_chars)
+        {
+            let removed = self.messages.remove(evict_idx);
+            total_chars = total_chars.saturating_sub(removed.content.as_deref().map_or(0, str::len));
+        }
+    }
+
+    /// Returns `(role, content)` pairs currently retained in the engine's sliding turn history.
+    pub fn history_snapshot(&self) -> Vec<(String, String)> {
+        self.messages
+            .iter()
+            .map(|m| (m.role.clone(), m.content.clone().unwrap_or_default()))
+            .collect()
     }
 }
 
@@ -487,10 +550,16 @@ impl InferenceEngine for EvrUniversalEngine {
         let mut schema_aborted = false;
 
         if content_type.contains("text/event-stream") {
-            use std::io::{BufRead, BufReader};
+            use std::io::{BufRead, BufReader, Write as _};
+            let stream_live = unsafe { libc::isatty(libc::STDERR_FILENO) == 1 }
+                && std::env::var("SPARK_STREAM_LIVE").as_deref() != Ok("0");
+            let mut printed_live = false;
             let reader = BufReader::new(resp.into_reader());
             for line_res in reader.lines() {
                 if cancel.load(Ordering::Relaxed) {
+                    if printed_live {
+                        let _ = write!(std::io::stderr(), "\x1b[0m\n");
+                    }
                     return Ok(GenerationResult {
                         text: content_text,
                         stop_reason: StopReason::Cancelled,
@@ -528,7 +597,16 @@ impl InferenceEngine for EvrUniversalEngine {
                         if let Some(dc) = delta.get("content").and_then(|v| v.as_str()) {
                             content_text.push_str(dc);
                             generated_tokens = generated_tokens.saturating_add(1);
-                            // OMP-style mid-stream schema guard: abort early if model drifts off JSON contract.
+                            if stream_live && !dc.is_empty() {
+                                let mut err = std::io::stderr().lock();
+                                if !printed_live {
+                                    let _ = write!(err, "\x1b[2;38;5;245m");
+                                    printed_live = true;
+                                }
+                                let _ = write!(err, "{dc}");
+                                let _ = err.flush();
+                            }
+                            // OMP-style mid-stream schema guard: abort early if model drifts off closed AgentDecision JSON contract.
                             if assembled_tool_name.is_empty() && check_stream_schema_guard(&content_text).is_some() {
                                 schema_aborted = true;
                                 break;
@@ -548,6 +626,15 @@ impl InferenceEngine for EvrUniversalEngine {
                         }
                     }
                 }
+            }
+            if printed_live {
+                let mut err = std::io::stderr().lock();
+                if schema_aborted {
+                    let _ = write!(err, "\x1b[0m \x1b[38;5;214m[guard-abort]\x1b[0m\n");
+                } else {
+                    let _ = write!(err, "\x1b[0m\n");
+                }
+                let _ = err.flush();
             }
             if content_text.trim().is_empty() && !assembled_tool_name.is_empty() {
                 let parsed_args: Value =
@@ -619,6 +706,7 @@ impl InferenceEngine for EvrUniversalEngine {
                 content: Some(content_text.clone()),
                 tool_calls: None,
             });
+            self.enforce_history_bounds();
         }
 
         Ok(GenerationResult {
@@ -653,11 +741,40 @@ pub fn check_stream_schema_guard(accumulated: &str) -> Option<&'static str> {
     } else if let Some(rest) = s.strip_prefix("```") {
         s = rest.trim_start();
     }
-    if s.len() >= 48 && !s.contains('{') {
+    let Some(brace_idx) = s.find('{') else {
+        if s.len() >= 48 {
+            return Some("prose_without_json_object");
+        }
+        return None;
+    };
+    if brace_idx >= 48 {
         return Some("prose_without_json_object");
     }
-    if s.starts_with('{') && s.len() >= 64 && !s.contains("\"action\"") && !s.contains("\"tool\"") {
+    let json_slice = &s[brace_idx..];
+    if json_slice.len() >= 64 && !json_slice.contains("\"action\"") {
         return Some("invalid_json_schema");
+    }
+    // Early check on completed `"action": "<variant>"` value before full object completes.
+    if let Some(action_pos) = json_slice.find("\"action\"") {
+        let after_key = &json_slice[action_pos + "\"action\"".len()..];
+        let trimmed_after = after_key.trim_start();
+        if let Some(after_colon) = trimmed_after.strip_prefix(':') {
+            let after_colon = after_colon.trim_start();
+            if let Some(after_open_quote) = after_colon.strip_prefix('"') {
+                if let Some(end_quote) = after_open_quote.find('"') {
+                    let variant = &after_open_quote[..end_quote];
+                    if !matches!(variant, "call_tool" | "ask_user" | "final_answer") {
+                        return Some("invalid_action_variant");
+                    }
+                }
+            }
+        }
+    }
+    // Once a balanced top-level JSON object is complete, validate strictly against closed AgentDecision.
+    if let Some(obj) = crate::extract_balanced_json(json_slice) {
+        if serde_json::from_str::<crate::AgentDecision>(obj).is_err() {
+            return Some("closed_schema_violation");
+        }
     }
     None
 }

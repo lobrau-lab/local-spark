@@ -563,8 +563,20 @@ async fn drain_stream<R: tokio::io::AsyncRead + Unpin>(mut reader: R, cap: usize
     }
 }
 
-#[cfg(target_os = "macos")]
-fn build_seatbelt_profile(workspace_root: &Path) -> String {
+/// Deterministic environment allowlist (`ENV-001`) injected after `Command::env_clear()`.
+pub fn confined_env_allowlist(job_tmpdir: &Path) -> [(&'static str, String); 5] {
+    [
+        ("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".to_string()),
+        ("TMPDIR", job_tmpdir.to_string_lossy().to_string()),
+        ("PYTHONNOUSERSITE", "1".to_string()),
+        ("PYTHONSAFEPATH", "1".to_string()),
+        ("PYTHONDONTWRITEBYTECODE", "1".to_string()),
+    ]
+}
+
+/// Builds a hardened macOS Seatbelt profile (`ISO-001`) using parameterized `(param "JOB_TMPDIR")`
+/// with no global temp/cache wildcards, while preserving Python/dyld startup paths.
+pub fn build_seatbelt_profile(workspace_root: &Path) -> String {
     let ws = workspace_root.to_string_lossy().replace('"', "\\\"");
     let home = std::env::var("HOME").unwrap_or_default().replace('"', "\\\"");
     let mut read_denies = String::new();
@@ -580,18 +592,53 @@ fn build_seatbelt_profile(workspace_root: &Path) -> String {
          {read_denies}\
          (deny file-read* (subpath \"{ws}/.git/hooks\"))\n\
          (deny file-write*)\n\
-         (allow file-write* (subpath \"{ws}\") (subpath \"/private/tmp\") (subpath \"/tmp\") (literal \"/dev/null\"))\n"
+         (allow file-read-metadata)\n\
+         (allow file-read* (subpath \"/System/Cryptexes\") (literal \"/dev/null\") (literal \"/dev/urandom\"))\n\
+         (allow file-read* file-write* (subpath (param \"JOB_TMPDIR\")))\n\
+         (allow file-write* (subpath \"{ws}\") (literal \"/dev/null\"))\n"
     )
+}
+
+struct JobTmpDirGuard {
+    path: PathBuf,
+}
+
+impl JobTmpDirGuard {
+    fn create() -> Result<Self> {
+        let dir = std::env::temp_dir().join(format!(
+            "spark_job_{}_{}",
+            std::process::id(),
+            TRACE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("Failed to create JOB_TMPDIR at {}", dir.display()))?;
+        let canon = dir.canonicalize().unwrap_or(dir);
+        Ok(Self { path: canon })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for JobTmpDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }
 
 fn spawn_confined_command(
     argv: &[String],
     workspace_root: &Path,
+    job_tmpdir: &Path,
     use_os_sandbox: bool,
 ) -> Result<tokio::process::Child> {
     let mut cmd = if use_os_sandbox && cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").is_file() {
         let mut c = tokio::process::Command::new("/usr/bin/sandbox-exec");
-        c.arg("-p").arg(build_seatbelt_profile(workspace_root));
+        c.arg("-D")
+            .arg(format!("JOB_TMPDIR={}", job_tmpdir.display()))
+            .arg("-p")
+            .arg(build_seatbelt_profile(workspace_root));
         c.arg(&argv[0]);
         c.args(&argv[1..]);
         c
@@ -601,13 +648,11 @@ fn spawn_confined_command(
         c
     };
 
-    cmd.current_dir(workspace_root)
-        .env_clear()
-        .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
-        .env("HOME", workspace_root)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
+    cmd.current_dir(workspace_root).env_clear();
+    for (k, v) in confined_env_allowlist(job_tmpdir) {
+        cmd.env(k, v);
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -639,9 +684,10 @@ pub async fn execute_confined_command(
         return Err(anyhow!("BLOCKED: {}", policy.reason));
     }
 
+    let job_tmpdir = JobTmpDirGuard::create()?;
     let timeout_ms = timeout_secs.clamp(1, DEFAULT_TIMEOUT_SECS) * 1000;
     let started = Instant::now();
-    let mut child = spawn_confined_command(argv, workspace_root, use_os_sandbox)?;
+    let mut child = spawn_confined_command(argv, workspace_root, job_tmpdir.path(), use_os_sandbox)?;
 
     let stdout_pipe = child.stdout.take().ok_or_else(|| anyhow!("missing stdout pipe"))?;
     let stderr_pipe = child.stderr.take().ok_or_else(|| anyhow!("missing stderr pipe"))?;
