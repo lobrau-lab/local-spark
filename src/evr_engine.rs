@@ -29,6 +29,25 @@ pub struct EvrUniversalConfig {
     pub max_history_turns: usize,
 }
 
+/// Resolves the active EVR home directory (`EVR_HOME` or `~/.evr`).
+/// In test mode (`EVR_ENV=test`), returns `None` unless `EVR_HOME` is explicitly set,
+/// preventing tests from reading or writing production `~/.evr/` state.
+pub fn resolve_evr_home() -> Option<PathBuf> {
+    if let Ok(evr_home) = std::env::var("EVR_HOME") {
+        let trimmed = evr_home.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(env) = std::env::var("EVR_ENV") {
+        if env.trim().eq_ignore_ascii_case("test") {
+            return None;
+        }
+    }
+    let home = std::env::var("HOME").ok()?;
+    Some(PathBuf::from(home).join(".evr"))
+}
+
 fn load_default_auth_token() -> Option<String> {
     if let Ok(tok) = std::env::var("EVR_AUTH_TOKEN").or_else(|_| std::env::var("EVR_API_KEY")) {
         let trimmed = tok.trim().to_string();
@@ -36,8 +55,7 @@ fn load_default_auth_token() -> Option<String> {
             return Some(trimmed);
         }
     }
-    let home = std::env::var("HOME").ok()?;
-    let path = PathBuf::from(home).join(".evr").join("auth_token");
+    let path = resolve_evr_home()?.join("auth_token");
     let meta = std::fs::metadata(&path).ok()?;
     let mode = meta.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
@@ -67,8 +85,7 @@ impl Default for EvrUniversalConfig {
         Self {
             base_url: std::env::var("EVR_BASE_URL")
                 .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string()),
-            model: std::env::var("EVR_MODEL")
-                .unwrap_or_else(|_| "EVR-LUNI".to_string()),
+            model: std::env::var("EVR_MODEL").unwrap_or_else(|_| "EVR-LUNI".to_string()),
             auth_token: load_default_auth_token(),
             agent_name: "local-spark".to_string(),
             owner_scope: "local:tk:ops".to_string(),
@@ -79,7 +96,11 @@ impl Default for EvrUniversalConfig {
                 .unwrap_or_else(|| format!("spark_task_{now}")),
             trace_id: std::env::var("SPARK_TRACE_ID")
                 .ok()
-                .filter(|s| s.len() == 32 && s.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()))
+                .filter(|s| {
+                    s.len() == 32
+                        && s.chars()
+                            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+                })
                 .unwrap_or_else(generate_trace_id_hex32),
             attempt_id,
             sequence: Arc::new(AtomicU64::new(0)),
@@ -175,19 +196,72 @@ impl EvrUniversalEngine {
             "latency_ms": latency_ms,
             "metadata": metadata,
         });
+        record_local_observation(&body);
         if req.send_json(body.clone()).is_err() {
             // Bounded durable outbox fallback so temporary evrd outages never silently drop events.
-            if let Ok(home) = std::env::var("HOME") {
-                let outbox = PathBuf::from(home).join(".evr").join("telemetry").join("spark_outbox.jsonl");
+            if let Some(evr_home) = resolve_evr_home() {
+                let outbox = evr_home.join("telemetry").join("spark_outbox.jsonl");
                 if let Some(parent) = outbox.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&outbox) {
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&outbox)
+                {
                     use std::io::Write as _;
                     let _ = writeln!(f, "{}", body);
                 }
             }
         }
+    }
+
+    /// Performs a prompt-free health probe against an OpenAI-compatible server.
+    /// It works with Ollama, oMLX, evrd, and other servers exposing `/v1/models`.
+    pub fn probe_server(cfg: &EvrUniversalConfig) -> String {
+        let started = std::time::Instant::now();
+        let url = format!("{}/v1/models", cfg.base_url.trim_end_matches('/'));
+        let mut req = ureq::get(&url).timeout(Duration::from_secs(3));
+        if let Some(tok) = &cfg.auth_token {
+            req = req.set("Authorization", &format!("Bearer {tok}"));
+        }
+        let result = match req.call() {
+            Ok(resp) => {
+                let status = resp.status();
+                let models = resp
+                    .into_json::<Value>()
+                    .ok()
+                    .and_then(|v| v.get("data").cloned())
+                    .and_then(|v| v.as_array().cloned())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|v| v.get("id").and_then(Value::as_str))
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                format!(
+                    "online · HTTP {status} · {}ms · models: {}",
+                    started.elapsed().as_millis(),
+                    if models.is_empty() {
+                        "(none reported)".to_string()
+                    } else {
+                        models.join(", ")
+                    }
+                )
+            }
+            Err(err) => format!("offline · {}ms · {err}", started.elapsed().as_millis()),
+        };
+        record_local_observation(&json!({
+            "schema_version": "spark-observation-v1",
+            "kind": "server_probe",
+            "base_url": cfg.base_url,
+            "model": cfg.model,
+            "result": result,
+            "timestamp": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+        }));
+        result
     }
 
     /// Builds a UAI-1 outcome payload for POST /v1/telemetry/outcomes.
@@ -227,7 +301,10 @@ impl EvrUniversalEngine {
         verified: Option<bool>,
         verifier: Option<&str>,
     ) {
-        let url = format!("{}/v1/telemetry/outcomes", cfg.base_url.trim_end_matches('/'));
+        let url = format!(
+            "{}/v1/telemetry/outcomes",
+            cfg.base_url.trim_end_matches('/')
+        );
         let mut req = ureq::post(&url).timeout(Duration::from_secs(2));
         if let Some(tok) = &cfg.auth_token {
             req = req.set("Authorization", &format!("Bearer {tok}"));
@@ -238,6 +315,12 @@ impl EvrUniversalEngine {
 
     /// Queries GET /v1/models from evrd for interactive `/models` inspection.
     pub fn list_models(cfg: &EvrUniversalConfig) -> Result<Vec<String>> {
+        let entries = Self::list_model_entries(cfg)?;
+        Ok(entries.into_iter().map(|e| e.id).collect())
+    }
+
+    /// Queries GET /v1/models with full owned_by, capabilities, and compatibility metadata.
+    pub fn list_model_entries(cfg: &EvrUniversalConfig) -> Result<Vec<crate::ui::EvrModelEntry>> {
         let url = format!("{}/v1/models", cfg.base_url.trim_end_matches('/'));
         let mut req = ureq::get(&url).timeout(Duration::from_secs(3));
         if let Some(tok) = &cfg.auth_token {
@@ -247,12 +330,128 @@ impl EvrUniversalEngine {
         let mut out = Vec::new();
         if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
             for item in arr {
-                if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                    out.push(id.to_string());
+                if let Ok(entry) = serde_json::from_value::<crate::ui::EvrModelEntry>(item.clone())
+                {
+                    out.push(entry);
                 }
             }
         }
         Ok(out)
+    }
+
+    /// Performs a single readiness check against evrd (/health + authenticated /v1/models).
+    pub fn check_readiness(cfg: &EvrUniversalConfig) -> crate::ui::ReadinessOutcome {
+        let base = cfg.base_url.trim_end_matches('/');
+        let health_url = format!("{base}/health");
+        if ureq::get(&health_url)
+            .timeout(Duration::from_secs(2))
+            .call()
+            .is_err()
+        {
+            return crate::ui::ReadinessOutcome::Unavailable {
+                endpoint: cfg.base_url.clone(),
+            };
+        }
+        let models_url = format!("{base}/v1/models");
+        let mut req = ureq::get(&models_url).timeout(Duration::from_secs(3));
+        if let Some(tok) = &cfg.auth_token {
+            req = req.set("Authorization", &format!("Bearer {tok}"));
+        }
+        match req.call() {
+            Ok(resp) => {
+                let count = resp
+                    .into_json::<Value>()
+                    .ok()
+                    .and_then(|v| v.get("data").and_then(Value::as_array).map(|a| a.len()))
+                    .unwrap_or(0);
+                crate::ui::ReadinessOutcome::Ready {
+                    model_count: count,
+                    auth_ok: true,
+                }
+            }
+            Err(ureq::Error::Status(401 | 403, _)) => crate::ui::ReadinessOutcome::AuthError {
+                endpoint: cfg.base_url.clone(),
+            },
+            Err(_) => crate::ui::ReadinessOutcome::Unavailable {
+                endpoint: cfg.base_url.clone(),
+            },
+        }
+    }
+
+    /// Polls EVR-Universe until ready or attempts are exhausted.
+    pub fn wait_for_readiness(
+        cfg: &EvrUniversalConfig,
+        max_attempts: usize,
+        delay: Duration,
+    ) -> crate::ui::ReadinessOutcome {
+        let attempts = max_attempts.max(1);
+        for i in 0..attempts {
+            let outcome = Self::check_readiness(cfg);
+            if matches!(
+                outcome,
+                crate::ui::ReadinessOutcome::Ready { .. }
+                    | crate::ui::ReadinessOutcome::AuthError { .. }
+            ) {
+                return outcome;
+            }
+            if i + 1 < attempts {
+                std::thread::sleep(delay);
+            }
+        }
+        crate::ui::ReadinessOutcome::Unavailable {
+            endpoint: cfg.base_url.clone(),
+        }
+    }
+
+    /// Returns a clean usage summary from /v1/numops/snapshot (never fabricating zeros).
+    pub fn fetch_usage_summary(cfg: &EvrUniversalConfig) -> String {
+        let url = format!("{}/v1/numops/snapshot", cfg.base_url.trim_end_matches('/'));
+        let mut req = ureq::get(&url).timeout(Duration::from_secs(2));
+        if let Some(tok) = &cfg.auth_token {
+            req = req.set("Authorization", &format!("Bearer {tok}"));
+        }
+        let Ok(resp) = req.call() else {
+            return format!(
+                "Usage\n  status: evrd unreachable ({})\n  tokens: —\n  throughput: —",
+                cfg.base_url
+            );
+        };
+        let Ok(val) = resp.into_json::<Value>() else {
+            return "Usage\n  status: telemetry unreadable\n  tokens: —".to_string();
+        };
+        let inf = val.get("inference");
+        let in_tok = inf
+            .and_then(|i| i.get("total_input_tokens"))
+            .and_then(Value::as_u64)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "—".to_string());
+        let out_tok = inf
+            .and_then(|i| i.get("total_output_tokens"))
+            .and_then(Value::as_u64)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "—".to_string());
+        let tps = inf
+            .and_then(|i| i.get("tokens_per_sec"))
+            .and_then(Value::as_f64)
+            .filter(|v| *v > 0.0)
+            .map(|v| format!("{v:.1} tok/s"))
+            .unwrap_or_else(|| "—".to_string());
+        let ttft = inf
+            .and_then(|i| i.get("avg_ttft_ms"))
+            .and_then(Value::as_f64)
+            .filter(|v| *v > 0.0)
+            .map(|ms| format!("{ms:.0}ms"))
+            .unwrap_or_else(|| "—".to_string());
+        let itl = inf
+            .and_then(|i| i.get("avg_itl_ms"))
+            .and_then(Value::as_f64)
+            .filter(|v| *v > 0.0)
+            .map(|ms| format!("{ms:.1}ms"))
+            .unwrap_or_else(|| "—".to_string());
+        format!(
+            "Usage\n  model: {}\n  input tokens: {in_tok}\n  output tokens: {out_tok}\n  throughput: {tps}\n  avg TTFT: {ttft}\n  avg ITL: {itl}",
+            cfg.model
+        )
     }
 
     /// Pulls a compact one-line operational footer from evrd's GET /v1/numops/snapshot.
@@ -263,7 +462,11 @@ impl EvrUniversalEngine {
             req = req.set("Authorization", &format!("Bearer {tok}"));
         }
         let Ok(resp) = req.call() else {
-            return format!("{} | evrd: offline | trace={}", cfg.model, &cfg.trace_id[..8]);
+            return format!(
+                "{} | evrd: offline | trace={}",
+                cfg.model,
+                &cfg.trace_id[..8]
+            );
         };
         let Ok(val) = resp.into_json::<Value>() else {
             return format!("{} | evrd: ok | trace={}", cfg.model, &cfg.trace_id[..8]);
@@ -271,58 +474,41 @@ impl EvrUniversalEngine {
         Self::format_forge_strip(cfg, &val, true)
     }
 
-    /// Formats the Industrial-Amber Rust Forge telemetry strip for spark's live pinned rail.
+    /// Formats the stable operator telemetry bar for spark's live pinned rail.
     pub fn format_forge_strip(cfg: &EvrUniversalConfig, val: &Value, connected: bool) -> String {
-        let inf = val.get("inference");
-        let hw = val.get("hardware");
-        let rel = val.get("reliability");
-        let scores = val.get("scores");
-        let tps = inf
-            .and_then(|i| i.get("tokens_per_sec"))
-            .and_then(|v| v.as_f64())
-            .map(|v| format!("{v:.1}t/s"))
-            .unwrap_or_else(|| "--t/s".to_string());
-        let ttft = inf
-            .and_then(|i| i.get("avg_ttft_ms"))
-            .and_then(|v| v.as_f64())
-            .map(|v| format!("{v:.0}ms"))
-            .unwrap_or_else(|| "--ms".to_string());
-        let itl = inf
-            .and_then(|i| i.get("avg_itl_ms"))
-            .and_then(|v| v.as_f64())
-            .map(|v| format!("{v:.1}ms"))
-            .unwrap_or_else(|| "--ms".to_string());
-        let ram = hw
-            .and_then(|h| h.get("ram_percent"))
-            .and_then(|v| v.as_f64())
-            .map(|v| format!("{v:.0}%"))
-            .unwrap_or_else(|| "--%".to_string());
-        let watts = hw
-            .and_then(|h| h.get("power_draw_watts"))
-            .and_then(|v| v.as_f64())
-            .map(|v| format!("{v:.0}W"))
-            .unwrap_or_else(|| "--W".to_string());
-        let r_task = rel
-            .and_then(|r| r.get("r_task"))
-            .and_then(|v| v.as_f64())
-            .map(|v| format!("{v:.3}"))
-            .unwrap_or_else(|| "--".to_string());
-        let honesty = scores
-            .and_then(|s| {
-                s.get("overall")
-                    .and_then(|o| o.get("honesty_points"))
-                    .or_else(|| s.get("honesty_points"))
-                    .or_else(|| s.get("total_points"))
-            })
-            .and_then(|v| v.as_i64())
-            .map(|v| format!("{v:+}"))
-            .unwrap_or_else(|| "--".to_string());
-        let dot = if connected { "LIVE" } else { "SYNC" };
-        format!(
-            "SPARK//FORGE [{dot}] │ {} │ {tps} TTFT:{ttft} ITL:{itl} │ RAM:{ram} {watts} │ R:{r_task} H:{honesty} │ #{}",
-            cfg.model,
-            &cfg.trace_id[..8]
-        )
+        let snap = crate::ui::StatusBarSnapshot::from_numops(
+            &cfg.model,
+            &cfg.trace_id,
+            if connected { "IDLE" } else { "OFFLINE" },
+            Some(val),
+            connected,
+        );
+        crate::ui::render_status_bar(&snap)
+    }
+
+    /// Reads a shared telemetry label safely, falling back to `default_val` if poisoned.
+    pub fn read_shared_label(shared: &std::sync::Mutex<String>, default_val: &str) -> String {
+        shared
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| default_val.to_string())
+    }
+
+    /// Builds a `StatusBarSnapshot` using the latest shared active model and session state labels.
+    pub fn build_live_status_snapshot(
+        cfg: &EvrUniversalConfig,
+        active_model: &std::sync::Mutex<String>,
+        state_label: &std::sync::Mutex<String>,
+        val: Option<&Value>,
+        connected: bool,
+    ) -> crate::ui::StatusBarSnapshot {
+        let model = Self::read_shared_label(active_model, &cfg.model);
+        let state = if connected {
+            Self::read_shared_label(state_label, "IDLE")
+        } else {
+            "OFFLINE".to_string()
+        };
+        crate::ui::StatusBarSnapshot::from_numops(&model, &cfg.trace_id, &state, val, connected)
     }
 
     /// Spawns a background auto-connecting SSE telemetry rail pinned to row 1 for spark REPL.
@@ -330,24 +516,30 @@ impl EvrUniversalEngine {
         cfg: EvrUniversalConfig,
         stop: Arc<AtomicBool>,
         dock_enabled: Arc<AtomicBool>,
+        state_label: Arc<std::sync::Mutex<String>>,
+        active_model: Arc<std::sync::Mutex<String>>,
     ) -> std::thread::JoinHandle<()> {
         use std::io::{BufRead, BufReader, Write as _};
         std::thread::Builder::new()
             .name("spark-forge-telemetry".into())
             .spawn(move || {
                 let is_tty = unsafe { libc::isatty(libc::STDOUT_FILENO) == 1 };
-                let render = |line: &str, connected: bool| {
+                let render = |snap: &crate::ui::StatusBarSnapshot| {
                     if !is_tty || !dock_enabled.load(Ordering::Relaxed) {
                         return;
                     }
-                    let bg = if connected { "\x1b[48;5;52m\x1b[38;5;220m" } else { "\x1b[48;5;236m\x1b[38;5;214m" };
+                    let line = crate::ui::render_status_bar(snap);
+                    let bg = snap.tone().ansi_bg();
                     let mut out = std::io::stdout().lock();
                     let _ = write!(out, "\x1b7\x1b[1;1H{bg}\x1b[1m {line} \x1b[0m\x1b[K\x1b8");
                     let _ = out.flush();
                 };
 
                 while !stop.load(Ordering::Relaxed) {
-                    let stream_url = format!("{}/v1/numops/stream?interval_ms=1500", cfg.base_url.trim_end_matches('/'));
+                    let stream_url = format!(
+                        "{}/v1/numops/stream?interval_ms=1500",
+                        cfg.base_url.trim_end_matches('/')
+                    );
                     let mut req = ureq::get(&stream_url)
                         .set("Accept", "text/event-stream")
                         .timeout(Duration::from_secs(6));
@@ -365,31 +557,47 @@ impl EvrUniversalEngine {
                                 let trimmed = line.trim();
                                 if let Some(payload) = trimmed.strip_prefix("data:") {
                                     if let Ok(val) = serde_json::from_str::<Value>(payload.trim()) {
-                                        let strip = Self::format_forge_strip(&cfg, &val, true);
-                                        render(&strip, true);
+                                        let snap = Self::build_live_status_snapshot(
+                                            &cfg,
+                                            &active_model,
+                                            &state_label,
+                                            Some(&val),
+                                            true,
+                                        );
+                                        render(&snap);
                                     }
                                 }
                             }
                         }
                         Err(_) => {
-                            // Fallback single snapshot poll when SSE stream is unavailable
-                            let snap_url = format!("{}/v1/numops/snapshot", cfg.base_url.trim_end_matches('/'));
+                            let snap_url = format!(
+                                "{}/v1/numops/snapshot",
+                                cfg.base_url.trim_end_matches('/')
+                            );
                             let mut sreq = ureq::get(&snap_url).timeout(Duration::from_secs(2));
                             if let Some(tok) = &cfg.auth_token {
                                 sreq = sreq.set("Authorization", &format!("Bearer {tok}"));
                             }
                             if let Ok(resp) = sreq.call() {
                                 if let Ok(val) = resp.into_json::<Value>() {
-                                    let strip = Self::format_forge_strip(&cfg, &val, true);
-                                    render(&strip, true);
+                                    let snap = Self::build_live_status_snapshot(
+                                        &cfg,
+                                        &active_model,
+                                        &state_label,
+                                        Some(&val),
+                                        true,
+                                    );
+                                    render(&snap);
                                 }
                             } else {
-                                let offline = format!(
-                                    "SPARK//FORGE [RECONNECTING] │ {} │ evrd offline │ #{}",
-                                    cfg.model,
-                                    &cfg.trace_id[..8]
+                                let snap = Self::build_live_status_snapshot(
+                                    &cfg,
+                                    &active_model,
+                                    &state_label,
+                                    None,
+                                    false,
                                 );
-                                render(&offline, false);
+                                render(&snap);
                             }
                             for _ in 0..20 {
                                 if stop.load(Ordering::Relaxed) {
@@ -466,7 +674,8 @@ impl EvrUniversalEngine {
             && (self.messages.len() > max_messages || total_chars > self.cfg.max_history_chars)
         {
             let removed = self.messages.remove(evict_idx);
-            total_chars = total_chars.saturating_sub(removed.content.as_deref().map_or(0, str::len));
+            total_chars =
+                total_chars.saturating_sub(removed.content.as_deref().map_or(0, str::len));
         }
     }
 
@@ -476,6 +685,33 @@ impl EvrUniversalEngine {
             .iter()
             .map(|m| (m.role.clone(), m.content.clone().unwrap_or_default()))
             .collect()
+    }
+}
+
+fn record_local_observation(value: &Value) {
+    if std::env::var("SPARK_OBSERVE").as_deref() != Ok("1") {
+        return;
+    }
+    let path = std::env::var_os("SPARK_OBSERVE_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(".spark/observations.jsonl"));
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::metadata(&path)
+        .map(|m| m.len() > 256 * 1024)
+        .unwrap_or(false)
+    {
+        let backup = path.with_extension("jsonl.1");
+        let _ = std::fs::rename(&path, backup);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write as _;
+        let _ = writeln!(file, "{value}");
     }
 }
 
@@ -587,7 +823,11 @@ impl InferenceEngine for EvrUniversalEngine {
                         generated_tokens = ct as usize;
                     }
                 }
-                if let Some(choice) = chunk.get("choices").and_then(|c| c.as_array()).and_then(|a| a.first()) {
+                if let Some(choice) = chunk
+                    .get("choices")
+                    .and_then(|c| c.as_array())
+                    .and_then(|a| a.first())
+                {
                     if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
                         if !fr.is_empty() {
                             finish_reason = Some(fr.to_string());
@@ -607,7 +847,9 @@ impl InferenceEngine for EvrUniversalEngine {
                                 let _ = err.flush();
                             }
                             // OMP-style mid-stream schema guard: abort early if model drifts off closed AgentDecision JSON contract.
-                            if assembled_tool_name.is_empty() && check_stream_schema_guard(&content_text).is_some() {
+                            if assembled_tool_name.is_empty()
+                                && check_stream_schema_guard(&content_text).is_some()
+                            {
                                 schema_aborted = true;
                                 break;
                             }
@@ -618,7 +860,9 @@ impl InferenceEngine for EvrUniversalEngine {
                                     if let Some(n) = fn_obj.get("name").and_then(|v| v.as_str()) {
                                         assembled_tool_name.push_str(n);
                                     }
-                                    if let Some(a) = fn_obj.get("arguments").and_then(|v| v.as_str()) {
+                                    if let Some(a) =
+                                        fn_obj.get("arguments").and_then(|v| v.as_str())
+                                    {
                                         assembled_tool_args.push_str(a);
                                     }
                                 }
@@ -658,8 +902,16 @@ impl InferenceEngine for EvrUniversalEngine {
                 .next()
                 .ok_or_else(|| anyhow!("EVR-Universe returned empty choices"))?;
             finish_reason = choice.finish_reason;
-            prompt_tokens = parsed.usage.as_ref().and_then(|u| u.prompt_tokens).unwrap_or(0);
-            generated_tokens = parsed.usage.as_ref().and_then(|u| u.completion_tokens).unwrap_or(0);
+            prompt_tokens = parsed
+                .usage
+                .as_ref()
+                .and_then(|u| u.prompt_tokens)
+                .unwrap_or(0);
+            generated_tokens = parsed
+                .usage
+                .as_ref()
+                .and_then(|u| u.completion_tokens)
+                .unwrap_or(0);
             content_text = choice.message.content.clone().unwrap_or_default();
             if content_text.trim().is_empty() {
                 if let Some(tcs) = &choice.message.tool_calls {
@@ -671,7 +923,9 @@ impl InferenceEngine for EvrUniversalEngine {
                             .unwrap_or("");
                         let raw_args = first.get("function").and_then(|f| f.get("arguments"));
                         let parsed_args: Value = match raw_args {
-                            Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
+                            Some(Value::String(s)) => {
+                                serde_json::from_str(s).unwrap_or_else(|_| json!({}))
+                            }
                             Some(v) => v.clone(),
                             None => json!({}),
                         };

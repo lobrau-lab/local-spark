@@ -42,8 +42,8 @@ impl Sha256Hasher {
     pub fn new() -> Self {
         Self {
             state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
             ],
             buf: [0u8; 64],
             buf_len: 0,
@@ -64,13 +64,20 @@ impl Sha256Hasher {
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(K256[i]).wrapping_add(w[i]);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K256[i])
+                .wrapping_add(w[i]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let temp2 = s0.wrapping_add(maj);
@@ -235,7 +242,13 @@ pub fn canonicalize_artifact_ref(workspace_root: &Path, rel: &str) -> String {
 
 const ALLOWED_PROGRAMS: &[&str] = &["cargo", "go", "python3", "pytest", "git", "make", "rg"];
 const ALLOWED_GIT_SUBCOMMANDS: &[&str] = &[
-    "status", "diff", "log", "show", "branch", "rev-parse", "ls-files",
+    "status",
+    "diff",
+    "log",
+    "show",
+    "branch",
+    "rev-parse",
+    "ls-files",
 ];
 
 #[derive(Debug, Clone)]
@@ -320,7 +333,11 @@ pub fn authorize_command(argv: &[String], workspace_root: &Path) -> CommandPolic
                 };
             }
             for arg in &argv[1..] {
-                if arg == "-c" || arg.starts_with("-c=") || arg == "--git-dir" || arg == "--work-tree" {
+                if arg == "-c"
+                    || arg.starts_with("-c=")
+                    || arg == "--git-dir"
+                    || arg == "--work-tree"
+                {
                     return CommandPolicyResult {
                         allowed: false,
                         reason: format!("git flag '{arg}' is blocked"),
@@ -340,7 +357,8 @@ pub fn authorize_command(argv: &[String], workspace_root: &Path) -> CommandPolic
         }
         "rg" => {
             for arg in &argv[1..] {
-                if arg == "--pre" || arg.starts_with("--pre=") || arg == "--pre-glob" || arg == "-z" {
+                if arg == "--pre" || arg.starts_with("--pre=") || arg == "--pre-glob" || arg == "-z"
+                {
                     return CommandPolicyResult {
                         allowed: false,
                         reason: format!("rg flag '{arg}' is blocked"),
@@ -359,13 +377,11 @@ pub fn authorize_command(argv: &[String], workspace_root: &Path) -> CommandPolic
             }
         }
         "python3" => {
-            let is_verifier = matches!(
-                argv.get(1).map(|s| s.as_str()),
-                Some("-m")
-            ) && matches!(
-                argv.get(2).map(|s| s.as_str()),
-                Some("unittest") | Some("pytest") | Some("py_compile")
-            );
+            let is_verifier = matches!(argv.get(1).map(|s| s.as_str()), Some("-m"))
+                && matches!(
+                    argv.get(2).map(|s| s.as_str()),
+                    Some("unittest") | Some("pytest") | Some("py_compile")
+                );
             if argv.get(1).map(|s| s.as_str()) == Some("-c") {
                 return CommandPolicyResult {
                     allowed: false,
@@ -380,8 +396,16 @@ pub fn authorize_command(argv: &[String], workspace_root: &Path) -> CommandPolic
                 allowed: true,
                 reason: "ok".to_string(),
                 verifier_role: is_verifier,
-                tool_class: if is_verifier { "verifier" } else { "diagnostic_readonly" },
-                artifact_refs: if refs.is_empty() { vec!["*".to_string()] } else { refs },
+                tool_class: if is_verifier {
+                    "verifier"
+                } else {
+                    "diagnostic_readonly"
+                },
+                artifact_refs: if refs.is_empty() {
+                    vec!["*".to_string()]
+                } else {
+                    refs
+                },
             }
         }
         "pytest" => {
@@ -391,7 +415,11 @@ pub fn authorize_command(argv: &[String], workspace_root: &Path) -> CommandPolic
                 reason: "ok".to_string(),
                 verifier_role: true,
                 tool_class: "verifier",
-                artifact_refs: if refs.is_empty() { vec!["*".to_string()] } else { refs },
+                artifact_refs: if refs.is_empty() {
+                    vec!["*".to_string()]
+                } else {
+                    refs
+                },
             }
         }
         "cargo" => {
@@ -566,7 +594,10 @@ async fn drain_stream<R: tokio::io::AsyncRead + Unpin>(mut reader: R, cap: usize
 /// Deterministic environment allowlist (`ENV-001`) injected after `Command::env_clear()`.
 pub fn confined_env_allowlist(job_tmpdir: &Path) -> [(&'static str, String); 5] {
     [
-        ("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".to_string()),
+        (
+            "PATH",
+            "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".to_string(),
+        ),
         ("TMPDIR", job_tmpdir.to_string_lossy().to_string()),
         ("PYTHONNOUSERSITE", "1".to_string()),
         ("PYTHONSAFEPATH", "1".to_string()),
@@ -578,7 +609,9 @@ pub fn confined_env_allowlist(job_tmpdir: &Path) -> [(&'static str, String); 5] 
 /// with no global temp/cache wildcards, while preserving Python/dyld startup paths.
 pub fn build_seatbelt_profile(workspace_root: &Path) -> String {
     let ws = workspace_root.to_string_lossy().replace('"', "\\\"");
-    let home = std::env::var("HOME").unwrap_or_default().replace('"', "\\\"");
+    let home = std::env::var("HOME")
+        .unwrap_or_default()
+        .replace('"', "\\\"");
     let mut read_denies = String::new();
     if !home.is_empty() {
         read_denies.push_str(&format!(
@@ -633,7 +666,10 @@ fn spawn_confined_command(
     job_tmpdir: &Path,
     use_os_sandbox: bool,
 ) -> Result<tokio::process::Child> {
-    let mut cmd = if use_os_sandbox && cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").is_file() {
+    let mut cmd = if use_os_sandbox
+        && cfg!(target_os = "macos")
+        && Path::new("/usr/bin/sandbox-exec").is_file()
+    {
         let mut c = tokio::process::Command::new("/usr/bin/sandbox-exec");
         c.arg("-D")
             .arg(format!("JOB_TMPDIR={}", job_tmpdir.display()))
@@ -662,7 +698,11 @@ fn spawn_confined_command(
         cmd.pre_exec(|| {
             let _ = libc::setpgid(0, 0);
             let max_fd = libc::sysconf(libc::_SC_OPEN_MAX);
-            let upper = if max_fd > 3 && max_fd < 4096 { max_fd as i32 } else { 256 };
+            let upper = if max_fd > 3 && max_fd < 4096 {
+                max_fd as i32
+            } else {
+                256
+            };
             for fd in 3..upper {
                 let _ = libc::close(fd);
             }
@@ -670,7 +710,8 @@ fn spawn_confined_command(
         });
     }
 
-    cmd.spawn().with_context(|| format!("Failed to spawn '{}'", argv[0]))
+    cmd.spawn()
+        .with_context(|| format!("Failed to spawn '{}'", argv[0]))
 }
 
 pub async fn execute_confined_command(
@@ -687,10 +728,17 @@ pub async fn execute_confined_command(
     let job_tmpdir = JobTmpDirGuard::create()?;
     let timeout_ms = timeout_secs.clamp(1, DEFAULT_TIMEOUT_SECS) * 1000;
     let started = Instant::now();
-    let mut child = spawn_confined_command(argv, workspace_root, job_tmpdir.path(), use_os_sandbox)?;
+    let mut child =
+        spawn_confined_command(argv, workspace_root, job_tmpdir.path(), use_os_sandbox)?;
 
-    let stdout_pipe = child.stdout.take().ok_or_else(|| anyhow!("missing stdout pipe"))?;
-    let stderr_pipe = child.stderr.take().ok_or_else(|| anyhow!("missing stderr pipe"))?;
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("missing stdout pipe"))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("missing stderr pipe"))?;
 
     let out_task = tokio::spawn(drain_stream(stdout_pipe, MAX_OUTPUT_BYTES));
     let err_task = tokio::spawn(drain_stream(stderr_pipe, MAX_OUTPUT_BYTES));
@@ -768,8 +816,18 @@ pub async fn execute_confined_command(
         stderr_bytes_captured: err_drain.captured.len(),
         stderr_bytes_seen: err_drain.bytes_seen,
         truncated,
-        stdout_hash_scope: if timed_out || !out_drain.complete { "partial_timeout" } else { "full_stream" }.to_string(),
-        stderr_hash_scope: if timed_out || !err_drain.complete { "partial_timeout" } else { "full_stream" }.to_string(),
+        stdout_hash_scope: if timed_out || !out_drain.complete {
+            "partial_timeout"
+        } else {
+            "full_stream"
+        }
+        .to_string(),
+        stderr_hash_scope: if timed_out || !err_drain.complete {
+            "partial_timeout"
+        } else {
+            "full_stream"
+        }
+        .to_string(),
         stdout_sha256: out_drain.sha256,
         stderr_sha256: err_drain.sha256,
         success,
@@ -799,21 +857,28 @@ pub struct ScopedRunCommand {
 
 impl ScopedRunCommand {
     pub fn new(workspace_root: PathBuf, use_os_sandbox: bool) -> Self {
-        Self { workspace_root, use_os_sandbox }
+        Self {
+            workspace_root,
+            use_os_sandbox,
+        }
     }
 }
 
 #[async_trait]
 impl LocalTool for ScopedRunCommand {
-    fn name(&self) -> &'static str { "run_command" }
+    fn name(&self) -> &'static str {
+        "run_command"
+    }
     fn description(&self) -> &'static str {
         "Run an allowlisted command directly (no shell) inside workspace. Args: {\"argv\": [\"python3\", \"-m\", \"unittest\", \"-v\", \"test_file.py\"]}"
     }
-    fn requires_approval(&self) -> bool { true }
+    fn requires_approval(&self) -> bool {
+        true
+    }
 
     async fn execute(&self, args: Value) -> Result<String> {
-        let parsed: RunCommandArgs = serde_json::from_value(args)
-            .map_err(|e| anyhow!("Invalid run_command args: {e}"))?;
+        let parsed: RunCommandArgs =
+            serde_json::from_value(args).map_err(|e| anyhow!("Invalid run_command args: {e}"))?;
         let meta = execute_confined_command(
             &parsed.argv,
             &self.workspace_root,
@@ -842,21 +907,28 @@ pub struct ScopedEditFile {
 
 impl ScopedEditFile {
     pub fn new(sandbox: Arc<PathSandbox>, workspace_root: PathBuf) -> Self {
-        Self { sandbox, workspace_root }
+        Self {
+            sandbox,
+            workspace_root,
+        }
     }
 }
 
 #[async_trait]
 impl LocalTool for ScopedEditFile {
-    fn name(&self) -> &'static str { "edit_file" }
+    fn name(&self) -> &'static str {
+        "edit_file"
+    }
     fn description(&self) -> &'static str {
         "Replace a unique exact substring in a workspace file atomically. Args: {\"path\": \"file.py\", \"old_string\": \"...\", \"new_string\": \"...\"}"
     }
-    fn requires_approval(&self) -> bool { true }
+    fn requires_approval(&self) -> bool {
+        true
+    }
 
     async fn execute(&self, args: Value) -> Result<String> {
-        let parsed: EditFileArgs = serde_json::from_value(args)
-            .map_err(|e| anyhow!("Invalid edit_file args: {e}"))?;
+        let parsed: EditFileArgs =
+            serde_json::from_value(args).map_err(|e| anyhow!("Invalid edit_file args: {e}"))?;
         if is_read_denied(&parsed.path) {
             return Err(anyhow!("Access denied to sensitive path: {}", parsed.path));
         }
@@ -882,7 +954,10 @@ impl LocalTool for ScopedEditFile {
             return Err(anyhow!("old_string not found in '{}'", parsed.path));
         }
         if count > 1 {
-            return Err(anyhow!("old_string matched {count} times in '{}'; provide more context for a unique match", parsed.path));
+            return Err(anyhow!(
+                "old_string matched {count} times in '{}'; provide more context for a unique match",
+                parsed.path
+            ));
         }
         let updated = content.replacen(&parsed.old_string, &parsed.new_string, 1);
         let target = self.workspace_root.join(&parsed.path).canonicalize()?;
@@ -934,15 +1009,19 @@ impl ScopedListDir {
 
 #[async_trait]
 impl LocalTool for ScopedListDir {
-    fn name(&self) -> &'static str { "list_dir" }
+    fn name(&self) -> &'static str {
+        "list_dir"
+    }
     fn description(&self) -> &'static str {
         "List files and directories inside workspace. Args: {\"path\": \".\"}"
     }
-    fn requires_approval(&self) -> bool { false }
+    fn requires_approval(&self) -> bool {
+        false
+    }
 
     async fn execute(&self, args: Value) -> Result<String> {
-        let parsed: ListDirArgs = serde_json::from_value(args)
-            .map_err(|e| anyhow!("Invalid list_dir args: {e}"))?;
+        let parsed: ListDirArgs =
+            serde_json::from_value(args).map_err(|e| anyhow!("Invalid list_dir args: {e}"))?;
         let rel = parsed.path.unwrap_or_else(|| ".".to_string());
         if Path::new(&rel).is_absolute() {
             return Err(anyhow!("Absolute paths are prohibited: {rel}"));
@@ -986,15 +1065,19 @@ impl ScopedGrep {
 
 #[async_trait]
 impl LocalTool for ScopedGrep {
-    fn name(&self) -> &'static str { "grep" }
+    fn name(&self) -> &'static str {
+        "grep"
+    }
     fn description(&self) -> &'static str {
         "Search workspace files for a substring. Args: {\"pattern\": \"def foo\", \"path\": \".\"}"
     }
-    fn requires_approval(&self) -> bool { false }
+    fn requires_approval(&self) -> bool {
+        false
+    }
 
     async fn execute(&self, args: Value) -> Result<String> {
-        let parsed: GrepArgs = serde_json::from_value(args)
-            .map_err(|e| anyhow!("Invalid grep args: {e}"))?;
+        let parsed: GrepArgs =
+            serde_json::from_value(args).map_err(|e| anyhow!("Invalid grep args: {e}"))?;
         let rel = parsed.path.unwrap_or_else(|| ".".to_string());
         if Path::new(&rel).is_absolute() {
             return Err(anyhow!("Absolute paths are prohibited: {rel}"));
@@ -1004,7 +1087,13 @@ impl LocalTool for ScopedGrep {
             return Err(anyhow!("Sandbox escape attempt detected"));
         }
         let mut matches = Vec::new();
-        collect_grep(&self.workspace_root, &target, &parsed.pattern, &mut matches, 0)?;
+        collect_grep(
+            &self.workspace_root,
+            &target,
+            &parsed.pattern,
+            &mut matches,
+            0,
+        )?;
         if matches.is_empty() {
             Ok("No matches found.".to_string())
         } else {
@@ -1024,7 +1113,11 @@ fn collect_grep(
         return Ok(());
     }
     if dir.is_file() {
-        let rel = dir.strip_prefix(root).unwrap_or(dir).to_string_lossy().to_string();
+        let rel = dir
+            .strip_prefix(root)
+            .unwrap_or(dir)
+            .to_string_lossy()
+            .to_string();
         if is_read_denied(&rel) {
             return Ok(());
         }
