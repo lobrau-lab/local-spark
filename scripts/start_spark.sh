@@ -82,15 +82,15 @@ if [ ! -x "$RELEASE_BIN" ]; then
     exit 1
 fi
 
-# 5. Check that EVR is reachable
+# 5. Check that EVR is reachable (bypassing any HTTP proxy for loopback)
 BASE_CLEAN="${EVR_BASE_URL%/}"
-if ! curl -fsS --max-time 3 "$BASE_CLEAN/health" >/dev/null 2>&1; then
+if ! curl --noproxy '*' -fsS --max-time 3 "$BASE_CLEAN/health" >/dev/null 2>&1; then
     printf 'EVR-Universe is not reachable.\n\nExpected endpoint:\n  %s\n\nStart native MLX evrd first:\n  cd /Users/tk/projects/evr-universe && EVR_NATIVE_MLX=1 ./server/evrd --model-root /Users/tk/projects/models --native-mlx\n' "$EVR_BASE_URL" >&2
     exit 1
 fi
 
 # 6. Check that selected model exists and is compatible (never silently change EVR_MODEL)
-MODELS_JSON="$(curl -fsS --max-time 4 -H "Authorization: Bearer $AUTH_TOKEN_VAL" "$BASE_CLEAN/v1/models" 2>/dev/null || true)"
+MODELS_JSON="$(curl --noproxy '*' -fsS --max-time 4 -H "Authorization: Bearer $AUTH_TOKEN_VAL" "$BASE_CLEAN/v1/models" 2>/dev/null || true)"
 if [ -z "$MODELS_JSON" ]; then
     printf 'EVR-Universe rejected authentication or /v1/models failed at %s.\n' "$EVR_BASE_URL" >&2
     exit 1

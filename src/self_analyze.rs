@@ -122,8 +122,10 @@ pub fn run_readonly_analysis(workspace: &Path, target: &str) -> Result<AnalysisR
                 file: rel.clone(),
                 line: Some(1),
                 title: format!("Split large module ({test_start} non-test lines)"),
-                rationale: "Large monolithic files slow review, testing, and targeted edits.".into(),
-                suggested_change: "Extract cohesive sub-responsibilities into focused submodules.".into(),
+                rationale: "Large monolithic files slow review, testing, and targeted edits."
+                    .into(),
+                suggested_change: "Extract cohesive sub-responsibilities into focused submodules."
+                    .into(),
             });
         }
 
@@ -148,11 +150,21 @@ pub fn run_readonly_analysis(workspace: &Path, target: &str) -> Result<AnalysisR
     {
         let gi_path = workspace.join(".gitignore");
         let gi = fs::read_to_string(&gi_path).unwrap_or_default();
-        let required = [".spark", ".env", "target/", "*.evrbin", "*.safetensors", "*.gguf"];
+        let required = [
+            ".spark",
+            ".env",
+            "target/",
+            "*.evrbin",
+            "*.safetensors",
+            "*.gguf",
+        ];
         let missing: Vec<&str> = required
             .iter()
             .copied()
-            .filter(|pat| !gi.lines().any(|l| l.trim() == *pat || l.trim().starts_with(pat)))
+            .filter(|pat| {
+                !gi.lines()
+                    .any(|l| l.trim() == *pat || l.trim().starts_with(pat))
+            })
             .collect();
         if !missing.is_empty() {
             proposals.push(AnalysisProposal {
@@ -217,7 +229,10 @@ pub fn render_analysis_report(report: &AnalysisReport) -> String {
     if report.proposals.is_empty() {
         out.push_str("\n  No ranked proposals found.\n");
     } else {
-        out.push_str(&format!("\nRanked Proposals ({}):\n", report.proposals.len()));
+        out.push_str(&format!(
+            "\nRanked Proposals ({}):\n",
+            report.proposals.len()
+        ));
         for (i, p) in report.proposals.iter().enumerate() {
             let loc = match p.line {
                 Some(ln) => format!("{}:{}", p.file, ln),

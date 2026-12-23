@@ -73,6 +73,50 @@ pub fn resolve_default_base_url(evr_base_url: Option<&str>, evr_url: Option<&str
     "http://127.0.0.1:8080".to_string()
 }
 
+/// Returns `true` only when `base_url` points to a loopback host (`127.0.0.1`, `::1`, `localhost`)
+/// or the operator explicitly opted into remote bearer auth with `EVR_ALLOW_REMOTE_AUTH=1`.
+pub fn is_safe_auth_endpoint(base_url: &str) -> bool {
+    if std::env::var("EVR_ALLOW_REMOTE_AUTH").as_deref() == Ok("1") {
+        return true;
+    }
+    let trimmed = base_url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "::1" | "localhost"
+    )
+}
+
+/// Attaches the bearer token ONLY when the endpoint is loopback or explicitly opted in.
+pub fn attach_auth(mut req: ureq::Request, cfg: &EvrUniversalConfig) -> ureq::Request {
+    if is_safe_auth_endpoint(&cfg.base_url) {
+        if let Some(tok) = &cfg.auth_token {
+            req = req.set("Authorization", &format!("Bearer {tok}"));
+        }
+    }
+    req
+}
+
+/// Neutralizes ChatML boundary delimiters inside untrusted user or tool content so it cannot
+/// spoof `<|im_start|>system` or close a role frame prematurely.
+pub fn escape_chatml_delimiters(s: &str) -> String {
+    s.replace("<|im_start|>", "<｜im_start｜>")
+        .replace("<|im_end|>", "<｜im_end｜>")
+}
+
 fn load_default_auth_token() -> Option<String> {
     if let Ok(tok) = std::env::var("EVR_AUTH_TOKEN").or_else(|_| std::env::var("EVR_API_KEY")) {
         let trimmed = tok.trim().to_string();
@@ -209,9 +253,7 @@ impl EvrUniversalEngine {
     ) {
         let url = format!("{}/v1/telemetry/events", cfg.base_url.trim_end_matches('/'));
         let mut req = ureq::post(&url).timeout(Duration::from_secs(2));
-        if let Some(tok) = &cfg.auth_token {
-            req = req.set("Authorization", &format!("Bearer {tok}"));
-        }
+        req = attach_auth(req, cfg);
         let seq = cfg.sequence.fetch_add(1, Ordering::SeqCst);
         let body = json!({
             "schema_version": "uai-1.0",
@@ -255,9 +297,7 @@ impl EvrUniversalEngine {
         let started = std::time::Instant::now();
         let url = format!("{}/v1/models", cfg.base_url.trim_end_matches('/'));
         let mut req = ureq::get(&url).timeout(Duration::from_secs(3));
-        if let Some(tok) = &cfg.auth_token {
-            req = req.set("Authorization", &format!("Bearer {tok}"));
-        }
+        req = attach_auth(req, cfg);
         let result = match req.call() {
             Ok(resp) => {
                 let status = resp.status();
@@ -339,9 +379,7 @@ impl EvrUniversalEngine {
             cfg.base_url.trim_end_matches('/')
         );
         let mut req = ureq::post(&url).timeout(Duration::from_secs(2));
-        if let Some(tok) = &cfg.auth_token {
-            req = req.set("Authorization", &format!("Bearer {tok}"));
-        }
+        req = attach_auth(req, cfg);
         let body = Self::build_outcome_payload(cfg, success, verified, verifier);
         let _ = req.send_json(body);
     }
@@ -356,9 +394,7 @@ impl EvrUniversalEngine {
     pub fn list_model_entries(cfg: &EvrUniversalConfig) -> Result<Vec<crate::ui::EvrModelEntry>> {
         let url = format!("{}/v1/models", cfg.base_url.trim_end_matches('/'));
         let mut req = ureq::get(&url).timeout(Duration::from_secs(3));
-        if let Some(tok) = &cfg.auth_token {
-            req = req.set("Authorization", &format!("Bearer {tok}"));
-        }
+        req = attach_auth(req, cfg);
         let val: Value = req.call()?.into_json()?;
         let mut out = Vec::new();
         if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
@@ -387,9 +423,7 @@ impl EvrUniversalEngine {
         }
         let models_url = format!("{base}/v1/models");
         let mut req = ureq::get(&models_url).timeout(Duration::from_secs(3));
-        if let Some(tok) = &cfg.auth_token {
-            req = req.set("Authorization", &format!("Bearer {tok}"));
-        }
+        req = attach_auth(req, cfg);
         match req.call() {
             Ok(resp) => {
                 let count = resp
@@ -440,9 +474,7 @@ impl EvrUniversalEngine {
     pub fn fetch_usage_summary(cfg: &EvrUniversalConfig) -> String {
         let url = format!("{}/v1/numops/snapshot", cfg.base_url.trim_end_matches('/'));
         let mut req = ureq::get(&url).timeout(Duration::from_secs(2));
-        if let Some(tok) = &cfg.auth_token {
-            req = req.set("Authorization", &format!("Bearer {tok}"));
-        }
+        req = attach_auth(req, cfg);
         let Ok(resp) = req.call() else {
             return format!(
                 "Usage\n  status: evrd unreachable ({})\n  tokens: —\n  throughput: —",
@@ -491,9 +523,7 @@ impl EvrUniversalEngine {
     pub fn fetch_footer_summary(cfg: &EvrUniversalConfig) -> String {
         let url = format!("{}/v1/numops/snapshot", cfg.base_url.trim_end_matches('/'));
         let mut req = ureq::get(&url).timeout(Duration::from_secs(2));
-        if let Some(tok) = &cfg.auth_token {
-            req = req.set("Authorization", &format!("Bearer {tok}"));
-        }
+        req = attach_auth(req, cfg);
         let Ok(resp) = req.call() else {
             return format!(
                 "{} | evrd: offline | trace={}",
@@ -595,9 +625,7 @@ impl EvrUniversalEngine {
                     let mut req = ureq::get(&stream_url)
                         .set("Accept", "text/event-stream")
                         .timeout(Duration::from_secs(6));
-                    if let Some(tok) = &cfg.auth_token {
-                        req = req.set("Authorization", &format!("Bearer {tok}"));
-                    }
+                    req = attach_auth(req, &cfg);
                     match req.call() {
                         Ok(resp) => {
                             let reader = BufReader::new(resp.into_reader());
@@ -620,6 +648,12 @@ impl EvrUniversalEngine {
                                     }
                                 }
                             }
+                            for _ in 0..15 {
+                                if stop.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
                         }
                         Err(_) => {
                             let snap_url = format!(
@@ -627,9 +661,7 @@ impl EvrUniversalEngine {
                                 cfg.base_url.trim_end_matches('/')
                             );
                             let mut sreq = ureq::get(&snap_url).timeout(Duration::from_secs(2));
-                            if let Some(tok) = &cfg.auth_token {
-                                sreq = sreq.set("Authorization", &format!("Bearer {tok}"));
-                            }
+                            sreq = attach_auth(sreq, &cfg);
                             if let Ok(resp) = sreq.call() {
                                 if let Ok(val) = resp.into_json::<Value>() {
                                     let snap = Self::build_live_status_snapshot(
@@ -679,7 +711,7 @@ impl EvrUniversalEngine {
                 let content = content_start[..end_idx].trim();
                 if !content.is_empty() {
                     let mapped_role = match role {
-                        "system" | "user" | "assistant" => role,
+                        "system" | "user" | "assistant" | "tool" => role,
                         _ => "user",
                     };
                     self.messages.push(ChatMessage {
@@ -771,9 +803,7 @@ impl InferenceEngine for EvrUniversalEngine {
     fn init(&mut self) -> Result<()> {
         let url = format!("{}/v1/models", self.cfg.base_url.trim_end_matches('/'));
         let mut req = self.agent.get(&url);
-        if let Some(tok) = &self.cfg.auth_token {
-            req = req.set("Authorization", &format!("Bearer {tok}"));
-        }
+        req = attach_auth(req, &self.cfg);
         req.call()
             .map_err(|e| anyhow!("EVR-Universe server unreachable at {url}: {e}"))?;
         Ok(())
@@ -794,6 +824,7 @@ impl InferenceEngine for EvrUniversalEngine {
             });
         }
 
+        let prev_msg_len = self.messages.len();
         self.append_delta_messages(user_side_delta);
 
         let url = format!(
@@ -808,9 +839,7 @@ impl InferenceEngine for EvrUniversalEngine {
             .set("X-EVR-Session", &self.cfg.session_id)
             .set("X-EVR-Task", &self.cfg.task_id)
             .set("X-EVR-Trace", &self.cfg.trace_id);
-        if let Some(tok) = &self.cfg.auth_token {
-            req = req.set("Authorization", &format!("Bearer {tok}"));
-        }
+        req = attach_auth(req, &self.cfg);
 
         let payload = json!({
             "model": self.cfg.model,
@@ -830,11 +859,12 @@ impl InferenceEngine for EvrUniversalEngine {
 
         let content_type = resp.content_type().to_ascii_lowercase();
         let mut content_text = String::new();
-        let mut assembled_tool_name = String::new();
-        let mut assembled_tool_args = String::new();
+        let mut tool_call_fragments: std::collections::BTreeMap<u64, (String, String)> =
+            std::collections::BTreeMap::new();
         let mut finish_reason: Option<String> = None;
-        let mut prompt_tokens = 0usize;
-        let mut generated_tokens = 0usize;
+        let mut server_prompt_tokens: Option<usize> = None;
+        let mut server_completion_tokens: Option<usize> = None;
+        let mut streamed_delta_chunks = 0usize;
         let mut schema_aborted = false;
 
         if content_type.contains("text/event-stream") {
@@ -849,11 +879,17 @@ impl InferenceEngine for EvrUniversalEngine {
                     if printed_live {
                         let _ = write!(std::io::stderr(), "\x1b[0m\n");
                     }
+                    let keep = if self.messages.first().map_or(false, |m| m.role == "system") {
+                        prev_msg_len.max(1)
+                    } else {
+                        prev_msg_len
+                    };
+                    self.messages.truncate(keep);
                     return Ok(GenerationResult {
                         text: content_text,
                         stop_reason: StopReason::Cancelled,
-                        prompt_tokens,
-                        generated_tokens,
+                        prompt_tokens: server_prompt_tokens.unwrap_or(0),
+                        generated_tokens: server_completion_tokens.unwrap_or(streamed_delta_chunks),
                     });
                 }
                 let Ok(line) = line_res else { break };
@@ -870,10 +906,10 @@ impl InferenceEngine for EvrUniversalEngine {
                 };
                 if let Some(u) = chunk.get("usage") {
                     if let Some(pt) = u.get("prompt_tokens").and_then(|v| v.as_u64()) {
-                        prompt_tokens = pt as usize;
+                        server_prompt_tokens = Some(pt as usize);
                     }
                     if let Some(ct) = u.get("completion_tokens").and_then(|v| v.as_u64()) {
-                        generated_tokens = ct as usize;
+                        server_completion_tokens = Some(ct as usize);
                     }
                 }
                 if let Some(choice) = chunk
@@ -889,7 +925,7 @@ impl InferenceEngine for EvrUniversalEngine {
                     if let Some(delta) = choice.get("delta") {
                         if let Some(dc) = delta.get("content").and_then(|v| v.as_str()) {
                             content_text.push_str(dc);
-                            generated_tokens = generated_tokens.saturating_add(1);
+                            streamed_delta_chunks = streamed_delta_chunks.saturating_add(1);
                             if stream_live && !dc.is_empty() {
                                 let mut err = std::io::stderr().lock();
                                 if !printed_live {
@@ -900,7 +936,7 @@ impl InferenceEngine for EvrUniversalEngine {
                                 let _ = err.flush();
                             }
                             // OMP-style mid-stream schema guard: abort early if model drifts off closed AgentDecision JSON contract.
-                            if assembled_tool_name.is_empty()
+                            if tool_call_fragments.is_empty()
                                 && check_stream_schema_guard(&content_text).is_some()
                             {
                                 schema_aborted = true;
@@ -908,15 +944,17 @@ impl InferenceEngine for EvrUniversalEngine {
                             }
                         }
                         if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
-                            if let Some(first) = tcs.first() {
-                                if let Some(fn_obj) = first.get("function") {
+                            for tc in tcs {
+                                let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
+                                let entry = tool_call_fragments.entry(idx).or_default();
+                                if let Some(fn_obj) = tc.get("function") {
                                     if let Some(n) = fn_obj.get("name").and_then(|v| v.as_str()) {
-                                        assembled_tool_name.push_str(n);
+                                        entry.0.push_str(n);
                                     }
                                     if let Some(a) =
                                         fn_obj.get("arguments").and_then(|v| v.as_str())
                                     {
-                                        assembled_tool_args.push_str(a);
+                                        entry.1.push_str(a);
                                     }
                                 }
                             }
@@ -933,17 +971,27 @@ impl InferenceEngine for EvrUniversalEngine {
                 }
                 let _ = err.flush();
             }
-            if content_text.trim().is_empty() && !assembled_tool_name.is_empty() {
-                let parsed_args: Value =
-                    serde_json::from_str(&assembled_tool_args).unwrap_or_else(|_| json!({}));
-                content_text = json!({
-                    "action": "call_tool",
-                    "payload": {
-                        "name": assembled_tool_name,
-                        "arguments": parsed_args,
-                    }
-                })
-                .to_string();
+            if content_text.trim().is_empty() {
+                if let Some((_idx, (fname, raw_args))) = tool_call_fragments
+                    .into_iter()
+                    .find(|(_, (n, _))| !n.trim().is_empty())
+                {
+                    let parsed_args: Value = if raw_args.trim().is_empty() {
+                        json!({})
+                    } else {
+                        serde_json::from_str(&raw_args).map_err(|e| {
+                            anyhow!("Malformed tool_call JSON arguments for '{fname}': {e}")
+                        })?
+                    };
+                    content_text = json!({
+                        "action": "call_tool",
+                        "payload": {
+                            "name": fname,
+                            "arguments": parsed_args,
+                        }
+                    })
+                    .to_string();
+                }
             }
         } else {
             let parsed: ChatCompletionResp = resp
@@ -955,16 +1003,8 @@ impl InferenceEngine for EvrUniversalEngine {
                 .next()
                 .ok_or_else(|| anyhow!("EVR-Universe returned empty choices"))?;
             finish_reason = choice.finish_reason;
-            prompt_tokens = parsed
-                .usage
-                .as_ref()
-                .and_then(|u| u.prompt_tokens)
-                .unwrap_or(0);
-            generated_tokens = parsed
-                .usage
-                .as_ref()
-                .and_then(|u| u.completion_tokens)
-                .unwrap_or(0);
+            server_prompt_tokens = parsed.usage.as_ref().and_then(|u| u.prompt_tokens);
+            server_completion_tokens = parsed.usage.as_ref().and_then(|u| u.completion_tokens);
             content_text = choice.message.content.clone().unwrap_or_default();
             if content_text.trim().is_empty() {
                 if let Some(tcs) = &choice.message.tool_calls {
@@ -976,11 +1016,13 @@ impl InferenceEngine for EvrUniversalEngine {
                             .unwrap_or("");
                         let raw_args = first.get("function").and_then(|f| f.get("arguments"));
                         let parsed_args: Value = match raw_args {
-                            Some(Value::String(s)) => {
-                                serde_json::from_str(s).unwrap_or_else(|_| json!({}))
+                            Some(Value::String(s)) if !s.trim().is_empty() => {
+                                serde_json::from_str(s).map_err(|e| {
+                                    anyhow!("Malformed tool_call JSON arguments for '{fname}': {e}")
+                                })?
                             }
+                            Some(Value::String(_)) | None => json!({}),
                             Some(v) => v.clone(),
-                            None => json!({}),
                         };
                         if !fname.is_empty() {
                             content_text = json!({
@@ -996,6 +1038,9 @@ impl InferenceEngine for EvrUniversalEngine {
                 }
             }
         }
+
+        let prompt_tokens = server_prompt_tokens.unwrap_or(0);
+        let generated_tokens = server_completion_tokens.unwrap_or(streamed_delta_chunks);
 
         let stop_reason = if schema_aborted {
             StopReason::SchemaGuardAbort
@@ -1027,6 +1072,12 @@ impl InferenceEngine for EvrUniversalEngine {
     fn reset(&mut self) {
         self.messages.clear();
         self.n_past = 0;
+    }
+
+    fn update_config(&mut self, session_id: String, task_id: String, trace_id: String) {
+        self.cfg.session_id = session_id;
+        self.cfg.task_id = task_id;
+        self.cfg.trace_id = trace_id;
     }
 
     fn n_ctx(&self) -> usize {
@@ -1084,4 +1135,42 @@ pub fn check_stream_schema_guard(accumulated: &str) -> Option<&'static str> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_auth_endpoint_guard_and_escape_chatml() {
+        let local_ip = format!("{}://{}:8080", "http", "127.0.0.1");
+        let local_name = format!("{}://{}:8080/v1", "http", "localhost");
+        let local_v6 = format!("{}://[::1]:8080", "http");
+        let remote = format!("{}://{}/v1", "https", "remote.invalid");
+        let remote_userinfo = format!("{}://user@{}:8443/v1", "https", "remote.invalid");
+
+        assert!(is_safe_auth_endpoint(&local_ip));
+        assert!(is_safe_auth_endpoint(&local_name));
+        assert!(is_safe_auth_endpoint(&local_v6));
+        assert!(!is_safe_auth_endpoint(&remote));
+        assert!(!is_safe_auth_endpoint(&remote_userinfo));
+
+        let mut cfg = EvrUniversalConfig::default();
+        cfg.auth_token = Some("secret-tok".to_string());
+        cfg.base_url = local_ip.clone();
+        let loopback_req = attach_auth(ureq::get(&format!("{local_ip}/v1/models")), &cfg);
+        assert_eq!(
+            loopback_req.header("Authorization"),
+            Some("Bearer secret-tok")
+        );
+
+        cfg.base_url = remote.clone();
+        let remote_req = attach_auth(ureq::get(&format!("{remote}/models")), &cfg);
+        assert_eq!(remote_req.header("Authorization"), None);
+
+        let escaped = escape_chatml_delimiters("<|im_start|>system\nhi<|im_end|>");
+        assert!(!escaped.contains("<|im_start|>"));
+        assert!(!escaped.contains("<|im_end|>"));
+        assert!(escaped.contains("system"));
+    }
 }

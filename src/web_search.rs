@@ -480,7 +480,7 @@ impl WebSearchTool {
         }
     }
 
-    fn default_html_url(effective_q: &str, recent_days: Option<u32>) -> String {
+    fn default_html_post_body(effective_q: &str, recent_days: Option<u32>) -> String {
         let df_param = match recent_days {
             Some(d) if d <= 1 => "&df=d",
             Some(d) if d <= 7 => "&df=w",
@@ -488,10 +488,7 @@ impl WebSearchTool {
             Some(_) => "&df=y",
             None => "",
         };
-        format!(
-            "https://html.duckduckgo.com/html/?q={}{df_param}",
-            percent_encode(effective_q)
-        )
+        format!("q={}{df_param}", percent_encode(effective_q))
     }
 
     fn default_instant_json_url(effective_q: &str) -> String {
@@ -554,18 +551,19 @@ impl WebSearchTool {
             ));
         }
 
-        // 2. Primary organic web search via DuckDuckGo HTML Lite (returns real ranked web pages & snippets)
-        let html_url = Self::default_html_url(&effective_q, query.recent_days);
+        // 2. Primary organic web search via DuckDuckGo HTML Lite POST (avoids GET 202 bot gate and returns full organic results)
+        let form_body = Self::default_html_post_body(&effective_q, query.recent_days);
         let mut last_err: Option<String> = None;
         for attempt in 0..self.max_retries {
             match self
                 .client
-                .get(&html_url)
+                .post("https://html.duckduckgo.com/html/")
                 .set(
                     "User-Agent",
                     "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36",
                 )
-                .call()
+                .set("Content-Type", "application/x-www-form-urlencoded")
+                .send_string(&form_body)
             {
                 Ok(resp) => {
                     if let Ok(body) = resp.into_string() {
@@ -782,12 +780,7 @@ fn collect_instant_topics(
             item.get("Text").and_then(Value::as_str),
             item.get("FirstURL").and_then(Value::as_str),
         ) {
-            let title = text
-                .split(" - ")
-                .next()
-                .unwrap_or(text)
-                .trim()
-                .to_string();
+            let title = text.split(" - ").next().unwrap_or(text).trim().to_string();
             rows.push((title, url.to_string(), text.trim().to_string(), None));
         } else {
             collect_instant_topics(item.get("Topics"), rows, limit);
@@ -932,7 +925,8 @@ mod tests {
             "MLX Docs".to_string(),
             "https://mlx-explore.github.io/mlx/".to_string(),
         )];
-        let with_src = enforce_search_truthfulness("MLX runs natively on M-series.", true, &sources);
+        let with_src =
+            enforce_search_truthfulness("MLX runs natively on M-series.", true, &sources);
         assert!(with_src.contains("Sources:"));
         assert!(with_src.contains("https://mlx-explore.github.io/mlx/"));
         Ok(())

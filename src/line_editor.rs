@@ -18,7 +18,10 @@ extern "C" fn handle_sigwinch(_sig: libc::c_int) {
 /// Installs a `SIGWINCH` handler so terminal resize events trigger immediate UI layout updates.
 pub fn install_sigwinch_handler() {
     unsafe {
-        libc::signal(libc::SIGWINCH, handle_sigwinch as *const () as libc::sighandler_t);
+        libc::signal(
+            libc::SIGWINCH,
+            handle_sigwinch as *const () as libc::sighandler_t,
+        );
     }
 }
 
@@ -29,9 +32,8 @@ pub fn take_sigwinch_flag() -> bool {
 
 /// Enters the alternate screen buffer on interactive TTYs (unless `NO_ALT_SCREEN` or `SPARK_NO_ALT_SCREEN=1`).
 pub fn enter_alt_screen_if_tty() -> bool {
-    let is_tty = unsafe {
-        libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1
-    };
+    let is_tty =
+        unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 };
     if !is_tty || std::env::var("SPARK_NO_ALT_SCREEN").as_deref() == Ok("1") {
         return false;
     }
@@ -87,10 +89,7 @@ impl RawModeGuard {
     fn enter() -> Result<Self> {
         let mut orig: libc::termios = unsafe { std::mem::zeroed() };
         if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut orig) } != 0 {
-            return Err(anyhow!(
-                "tcgetattr failed: {}",
-                io::Error::last_os_error()
-            ));
+            return Err(anyhow!("tcgetattr failed: {}", io::Error::last_os_error()));
         }
         if let Ok(mut saved) = SAVED_TERMIOS.lock() {
             *saved = Some(orig);
@@ -102,7 +101,7 @@ impl RawModeGuard {
         raw.c_cc[libc::VMIN] = 1;
         raw.c_cc[libc::VTIME] = 0;
 
-        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &raw) } != 0 {
+        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSADRAIN, &raw) } != 0 {
             return Err(anyhow!(
                 "tcsetattr raw failed: {}",
                 io::Error::last_os_error()
@@ -124,7 +123,7 @@ impl RawModeGuard {
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
         unsafe {
-            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &self.orig);
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSADRAIN, &self.orig);
         }
     }
 }
@@ -384,6 +383,28 @@ impl InputHistory {
             let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
         }
         Ok(())
+    }
+
+    /// Archives existing `.spark/history` to `.spark/archive/history-<timestamp>.bak` (mode 0600) before clearing.
+    pub fn archive_and_clear(&mut self) -> Result<Option<PathBuf>> {
+        let mut archived_to = None;
+        if self.path.is_file() && !self.entries.is_empty() {
+            if let Some(parent) = self.path.parent() {
+                let archive_dir = parent.join("archive");
+                std::fs::create_dir_all(&archive_dir)?;
+                let ts = crate::session_store::now_iso_utc().replace([':', '-'], "");
+                let dest = archive_dir.join(format!("history-{ts}.bak"));
+                std::fs::copy(&self.path, &dest)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600));
+                }
+                archived_to = Some(dest);
+            }
+        }
+        self.clear()?;
+        Ok(archived_to)
     }
 
     fn save(&self) -> Result<()> {
@@ -694,14 +715,9 @@ pub fn drive_editor_from_reader<R: Read>(
         let Some(ev) = read_key_from_reader(reader, verase)? else {
             return Ok(ReadOutcome::Eof);
         };
-        if let Some(outcome) = apply_key_event(
-            ev,
-            &mut buf,
-            &mut hist_idx,
-            &mut saved_draft,
-            history,
-            None,
-        ) {
+        if let Some(outcome) =
+            apply_key_event(ev, &mut buf, &mut hist_idx, &mut saved_draft, history, None)
+        {
             return Ok(outcome);
         }
     }
@@ -760,6 +776,28 @@ fn redraw_prompt_line(
     out.flush()
 }
 
+struct RawStdinFd;
+
+impl Read for RawStdinFd {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let rc = unsafe {
+            libc::read(
+                libc::STDIN_FILENO,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+            )
+        };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(rc as usize)
+        }
+    }
+}
+
 fn poll_stdin_ready(timeout_ms: i32) -> io::Result<bool> {
     let mut pfd = libc::pollfd {
         fd: libc::STDIN_FILENO,
@@ -786,9 +824,8 @@ pub fn read_line_with_viewport(
     history: &InputHistory,
     mut on_viewport: impl FnMut(ViewportAction),
 ) -> Result<ReadOutcome> {
-    let is_tty = unsafe {
-        libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1
-    };
+    let is_tty =
+        unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 };
     if !is_tty {
         print!("{prompt}");
         io::stdout().flush()?;
@@ -807,10 +844,9 @@ pub fn read_line_with_viewport(
     let mut buf = LineBuffer::new();
     let mut hist_idx: Option<usize> = None;
     let mut saved_draft = String::new();
+    let mut raw_stdin = RawStdinFd;
 
     redraw_prompt_line(prompt, prompt_visible_cols, input_row_fn(), &buf)?;
-
-    let stdin = io::stdin();
 
     loop {
         if take_sigwinch_flag() {
@@ -822,9 +858,7 @@ pub fn read_line_with_viewport(
             continue;
         }
 
-        let mut stdin_lock = stdin.lock();
-        let Some(ev) = read_key_from_reader(&mut stdin_lock, verase)? else {
-            drop(stdin_lock);
+        let Some(ev) = read_key_from_reader(&mut raw_stdin, verase)? else {
             let mut out = io::stdout().lock();
             if input_row_fn().is_none() {
                 let _ = write!(out, "\r\n");
@@ -832,7 +866,6 @@ pub fn read_line_with_viewport(
             let _ = out.flush();
             return Ok(ReadOutcome::Eof);
         };
-        drop(stdin_lock);
 
         if let Some(outcome) = apply_key_event(
             ev,

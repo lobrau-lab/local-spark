@@ -144,6 +144,7 @@ pub enum SparkCommand {
     Search(String),
     Analyze(String),
     Tools(String),
+    Memory(String),
     // Preserved existing Spark commands
     Rules,
     Context,
@@ -197,6 +198,7 @@ pub fn parse_operator_command(input: &str) -> Option<SparkCommand> {
         "/search" => Some(SparkCommand::Search(rest)),
         "/analyze" | "/self-improve" => Some(SparkCommand::Analyze(rest)),
         "/tools" => Some(SparkCommand::Tools(rest)),
+        "/memory" => Some(SparkCommand::Memory(rest)),
         "/rules" => Some(SparkCommand::Rules),
         "/context" => Some(SparkCommand::Context),
         "/probe" => Some(SparkCommand::Probe),
@@ -706,7 +708,11 @@ pub fn render_status_bar(snap: &StatusBarSnapshot) -> String {
 }
 
 /// Renders the status bar fit strictly within `max_cols` so narrow terminals never wrap onto row 2.
-pub fn render_status_bar_for_width(snap: &StatusBarSnapshot, max_cols: usize, compact: bool) -> String {
+pub fn render_status_bar_for_width(
+    snap: &StatusBarSnapshot,
+    max_cols: usize,
+    compact: bool,
+) -> String {
     let conn = if snap.connected { "LIVE" } else { "OFFLINE" };
     let state = if snap.state_label.is_empty() {
         "IDLE"
@@ -815,7 +821,10 @@ impl TerminalViewport {
     }
 
     /// Computes `(mid_top, mid_bot, event_row, input_row, footer_row)` in 1-based ANSI coordinates.
-    pub fn row_geometry(&self, rows: usize) -> Option<(usize, usize, Option<usize>, usize, Option<usize>)> {
+    pub fn row_geometry(
+        &self,
+        rows: usize,
+    ) -> Option<(usize, usize, Option<usize>, usize, Option<usize>)> {
         if !self.is_tty || rows < 8 {
             return None;
         }
@@ -846,7 +855,8 @@ impl TerminalViewport {
 
     pub fn input_row(&self) -> Option<usize> {
         let (_, rows) = terminal_size();
-        self.row_geometry(rows).map(|(_, _, _, input_row, _)| input_row)
+        self.row_geometry(rows)
+            .map(|(_, _, _, input_row, _)| input_row)
     }
 
     pub fn push_block(&mut self, text: &str) {
@@ -870,7 +880,11 @@ impl TerminalViewport {
         for line in clean.split('\n') {
             let line_clean = line.trim_end_matches('\r');
             self.raw_blocks.push(line_clean.to_string());
-            wrap_ansi_line(line_clean, self.wrapped_cols.saturating_sub(1).max(16), &mut self.wrapped_lines);
+            wrap_ansi_line(
+                line_clean,
+                self.wrapped_cols.saturating_sub(1).max(16),
+                &mut self.wrapped_lines,
+            );
         }
         if self.raw_blocks.len() > MAX_VIEWPORT_LINES {
             let excess = self.raw_blocks.len() - MAX_VIEWPORT_LINES;
@@ -936,9 +950,7 @@ impl TerminalViewport {
         };
         let busy = state.starts_with("LOCKED") || state.starts_with("INTERRUPTING");
         let raw = if busy {
-            format!(
-                "STATE: {state} │ Active job running │ Press Ctrl-C to cancel generation"
-            )
+            format!("STATE: {state} │ Active job running │ Press Ctrl-C to cancel generation")
         } else if compact {
             format!("STATE: {state} │ Ctrl-C cancel · PgUp/PgDn scroll · /dock")
         } else if self.scroll_offset > 0 {
@@ -961,7 +973,8 @@ impl TerminalViewport {
             return;
         }
         let (cols, rows) = terminal_size();
-        let Some((mid_top, mid_bot, event_row, _input_row, footer_row)) = self.row_geometry(rows) else {
+        let Some((mid_top, mid_bot, event_row, _input_row, footer_row)) = self.row_geometry(rows)
+        else {
             return;
         };
         let mut out = std::io::stdout().lock();
@@ -977,7 +990,8 @@ impl TerminalViewport {
             return;
         }
         let (cols, rows) = terminal_size();
-        let Some((mid_top, mid_bot, event_row, input_row, footer_row)) = self.row_geometry(rows) else {
+        let Some((mid_top, mid_bot, event_row, input_row, footer_row)) = self.row_geometry(rows)
+        else {
             return;
         };
         let vis_height = mid_bot.saturating_sub(mid_top) + 1;
@@ -1004,7 +1018,10 @@ impl TerminalViewport {
             if self.no_color {
                 let _ = write!(out, "\x1b[{input_row};1H{indicator}\x1b[K");
             } else {
-                let _ = write!(out, "\x1b[{input_row};1H\x1b[38;5;214m{indicator}\x1b[0m\x1b[K");
+                let _ = write!(
+                    out,
+                    "\x1b[{input_row};1H\x1b[38;5;214m{indicator}\x1b[0m\x1b[K"
+                );
             }
         }
 
@@ -1170,34 +1187,46 @@ mod tests {
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_bg = hits.clone();
 
+        listener.set_nonblocking(true).expect("nonblocking");
         let server = std::thread::spawn(move || {
-            for stream in listener.incoming().take(3) {
-                let Ok(mut s) = stream else { break };
-                let mut buf = [0u8; 1024];
-                let n = s.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let attempt = hits_bg.fetch_add(1, Ordering::SeqCst);
-                if attempt == 0 {
-                    // First /health attempt returns 503 to simulate EVR still starting up.
-                    let _ = s.write_all(
-                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
-                    );
-                } else if req.starts_with("GET /health") {
-                    let body = r#"{"status":"ok"}"#;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = s.write_all(resp.as_bytes());
-                } else {
-                    let body = r#"{"data":[{"id":"EVR-LUNI","owned_by":"evr-native"}]}"#;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = s.write_all(resp.as_bytes());
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let mut handled = 0usize;
+            while handled < 3 && std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 1024];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let attempt = hits_bg.fetch_add(1, Ordering::SeqCst);
+                        handled += 1;
+                        if attempt == 0 {
+                            let _ = s.write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                            );
+                        } else if req.starts_with("GET /health") {
+                            let body = r#"{"status":"ok"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = s.write_all(resp.as_bytes());
+                        } else {
+                            let body = r#"{"data":[{"id":"EVR-LUNI","owned_by":"evr-native"}]}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = s.write_all(resp.as_bytes());
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
                 }
             }
         });
@@ -1423,43 +1452,81 @@ mod tests {
 
     #[test]
     fn test_new_operator_commands_dock_mode_and_default_model_resolution() {
-        assert_eq!(parse_operator_command("/history"), Some(SparkCommand::History));
-        assert_eq!(parse_operator_command("/history clear"), Some(SparkCommand::HistoryClear));
-        assert_eq!(parse_operator_command("/session"), Some(SparkCommand::Session(String::new())));
-        assert_eq!(parse_operator_command("/sessions"), Some(SparkCommand::Sessions));
-        assert_eq!(parse_operator_command("/export markdown notes"), Some(SparkCommand::Export("markdown notes".into())));
-        assert_eq!(parse_operator_command("/search rust termios"), Some(SparkCommand::Search("rust termios".into())));
-        assert_eq!(parse_operator_command("/analyze src/main.rs"), Some(SparkCommand::Analyze("src/main.rs".into())));
-        assert_eq!(parse_operator_command("/tools list"), Some(SparkCommand::Tools("list".into())));
+        assert_eq!(
+            parse_operator_command("/history"),
+            Some(SparkCommand::History)
+        );
+        assert_eq!(
+            parse_operator_command("/history clear"),
+            Some(SparkCommand::HistoryClear)
+        );
+        assert_eq!(
+            parse_operator_command("/session"),
+            Some(SparkCommand::Session(String::new()))
+        );
+        assert_eq!(
+            parse_operator_command("/sessions"),
+            Some(SparkCommand::Sessions)
+        );
+        assert_eq!(
+            parse_operator_command("/export markdown notes"),
+            Some(SparkCommand::Export("markdown notes".into()))
+        );
+        assert_eq!(
+            parse_operator_command("/search rust termios"),
+            Some(SparkCommand::Search("rust termios".into()))
+        );
+        assert_eq!(
+            parse_operator_command("/analyze src/main.rs"),
+            Some(SparkCommand::Analyze("src/main.rs".into()))
+        );
+        assert_eq!(
+            parse_operator_command("/tools list"),
+            Some(SparkCommand::Tools("list".into()))
+        );
 
         assert_eq!(DockMode::Fixed.next(), DockMode::Compact);
         assert_eq!(DockMode::Compact.next(), DockMode::Hidden);
         assert_eq!(DockMode::Hidden.next(), DockMode::Fixed);
 
-        let snap = StatusBarSnapshot::from_numops("mlx/evr-qwen", "0123456789abcdef", "IDLE", None, true);
+        let snap =
+            StatusBarSnapshot::from_numops("mlx/evr-qwen", "0123456789abcdef", "IDLE", None, true);
         let narrow = render_status_bar_for_width(&snap, 32, false);
         assert!(narrow.chars().count() <= 30);
         assert!(narrow.ends_with('…'));
 
-        assert_eq!(crate::evr_engine::resolve_default_model(None, Some("1")), "mlx/evr-qwen");
-        assert_eq!(crate::evr_engine::resolve_default_model(None, Some("0")), "EVR-LUNI");
-        assert_eq!(crate::evr_engine::resolve_default_model(None, None), "EVR-LUNI");
-        assert_eq!(crate::evr_engine::resolve_default_model(Some("gguf/gemma-3-12b"), Some("1")), "gguf/gemma-3-12b");
+        assert_eq!(
+            crate::evr_engine::resolve_default_model(None, Some("1")),
+            "mlx/evr-qwen"
+        );
+        assert_eq!(
+            crate::evr_engine::resolve_default_model(None, Some("0")),
+            "EVR-LUNI"
+        );
+        assert_eq!(
+            crate::evr_engine::resolve_default_model(None, None),
+            "EVR-LUNI"
+        );
+        assert_eq!(
+            crate::evr_engine::resolve_default_model(Some("gguf/gemma-3-12b"), Some("1")),
+            "gguf/gemma-3-12b"
+        );
         let alt_a = format!("{}://{}", "http", "127.0.0.1:9090");
         let alt_b = format!("{}://{}", "http", "127.0.0.1:8081");
-        assert_eq!(crate::evr_engine::resolve_default_base_url(None, Some(&alt_a)), alt_a);
-        assert_eq!(crate::evr_engine::resolve_default_base_url(Some(&alt_b), Some(&alt_a)), alt_b);
+        assert_eq!(
+            crate::evr_engine::resolve_default_base_url(None, Some(&alt_a)),
+            alt_a
+        );
+        assert_eq!(
+            crate::evr_engine::resolve_default_base_url(Some(&alt_b), Some(&alt_a)),
+            alt_b
+        );
     }
 
     #[test]
     fn test_fixed_viewport_geometry_scrolling_auth_rejection_and_native_selection() {
-        let snap = StatusBarSnapshot::from_numops(
-            "mlx/evr-qwen",
-            "715d680d00112233",
-            "IDLE",
-            None,
-            true,
-        );
+        let snap =
+            StatusBarSnapshot::from_numops("mlx/evr-qwen", "715d680d00112233", "IDLE", None, true);
         // Non-TTY viewport renders cleanly without emitting raw cursor escape corruption
         let mut vp = TerminalViewport::new(
             false,
@@ -1486,7 +1553,10 @@ mod tests {
             "session-2026-12-23-715d680d".into(),
             StatusBarSnapshot::default(),
         );
-        assert_eq!(tty_vp.row_geometry(24), Some((2, 21, Some(22), 23, Some(24))));
+        assert_eq!(
+            tty_vp.row_geometry(24),
+            Some((2, 21, Some(22), 23, Some(24)))
+        );
         tty_vp.dock_mode = DockMode::Compact;
         assert_eq!(tty_vp.row_geometry(24), Some((2, 22, None, 23, Some(24))));
         tty_vp.dock_mode = DockMode::Hidden;
@@ -1495,16 +1565,31 @@ mod tests {
         // Missing/rejected auth token returns AuthError on HTTP 401
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).expect("nonblocking");
         let server = std::thread::spawn(move || {
-            for stream in listener.incoming().take(2) {
-                let Ok(mut s) = stream else { break };
-                let mut buf = [0u8; 1024];
-                let n = s.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                if req.starts_with("GET /health") {
-                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
-                } else {
-                    let _ = s.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let mut handled = 0usize;
+            while handled < 2 && std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 1024];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        handled += 1;
+                        if req.starts_with("GET /health") {
+                            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+                        } else {
+                            let _ = s.write_all(
+                                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n",
+                            );
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
                 }
             }
         });

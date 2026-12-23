@@ -69,11 +69,7 @@ pub fn redact_secrets(input: &str, active_token: Option<&str>) -> String {
 
 fn is_sensitive_env_key(key: &str) -> bool {
     let upper = key.trim().to_ascii_uppercase();
-    if upper.len() < 3
-        || !upper
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
+    if upper.len() < 3 || !upper.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return false;
     }
     let suffixes = [
@@ -128,7 +124,10 @@ fn redact_line_tokens(line: &str) -> String {
             result.push_str(&rem[..7]);
             result.push_str("[REDACTED]");
             i += 7;
-            while i < chars.len() && !chars[i].is_whitespace() && chars[i] != '"' && chars[i] != '\''
+            while i < chars.len()
+                && !chars[i].is_whitespace()
+                && chars[i] != '"'
+                && chars[i] != '\''
             {
                 i += 1;
             }
@@ -152,7 +151,10 @@ fn redact_line_tokens(line: &str) -> String {
             result.push_str(&rem[..plen]);
             result.push_str("[REDACTED]");
             i += plen;
-            while i < chars.len() && !chars[i].is_whitespace() && chars[i] != '"' && chars[i] != '\''
+            while i < chars.len()
+                && !chars[i].is_whitespace()
+                && chars[i] != '"'
+                && chars[i] != '\''
             {
                 i += 1;
             }
@@ -656,7 +658,10 @@ fn render_session_markdown(
 ) -> String {
     let vis = store.visible_records();
     let mut md = String::new();
-    md.push_str(&format!("# Spark Session Export: {}\n\n", store.session_id()));
+    md.push_str(&format!(
+        "# Spark Session Export: {}\n\n",
+        store.session_id()
+    ));
     md.push_str(&format!("- **Session ID**: `{}`\n", store.session_id()));
     md.push_str(&format!("- **Started**: {}\n", store.started_at()));
     md.push_str(&format!("- **Exported**: {}\n", now_iso_utc()));
@@ -675,7 +680,12 @@ fn render_session_markdown(
             "assistant" => "Assistant",
             other => other,
         };
-        md.push_str(&format!("## {}. {} ({})\n\n", i + 1, heading, rec.timestamp));
+        md.push_str(&format!(
+            "## {}. {} ({})\n\n",
+            i + 1,
+            heading,
+            rec.timestamp
+        ));
         md.push_str(&format!(
             "- **Model**: `{}` | **Trace**: `{}`",
             rec.model, rec.trace_id

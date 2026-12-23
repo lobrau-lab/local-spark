@@ -526,6 +526,7 @@ pub trait InferenceEngine: Send + 'static {
         cancel: &AtomicBool,
     ) -> Result<GenerationResult>;
     fn reset(&mut self);
+    fn update_config(&mut self, _session_id: String, _task_id: String, _trace_id: String) {}
     fn n_ctx(&self) -> usize;
     fn n_past(&self) -> usize;
 }
@@ -539,6 +540,11 @@ enum InferenceCommand {
     },
     Reset {
         responder: oneshot::Sender<Result<()>>,
+    },
+    UpdateConfig {
+        session_id: String,
+        task_id: String,
+        trace_id: String,
     },
 }
 
@@ -605,6 +611,23 @@ impl InferenceSession {
         rx.await
             .map_err(|_| anyhow!("Inference worker dropped reset response"))?
     }
+
+    /// Updates session/task/trace correlation headers on the worker-owned inference engine.
+    pub async fn update_config(
+        &self,
+        session_id: String,
+        task_id: String,
+        trace_id: String,
+    ) -> Result<()> {
+        self.sender
+            .send(InferenceCommand::UpdateConfig {
+                session_id,
+                task_id,
+                trace_id,
+            })
+            .await
+            .map_err(|_| anyhow!("Inference worker disconnected"))
+    }
 }
 
 #[derive(Clone)]
@@ -644,6 +667,13 @@ impl InferenceHandle {
                             engine.reset();
                             let _ = responder.send(Ok(()));
                         }
+                        InferenceCommand::UpdateConfig {
+                            session_id,
+                            task_id,
+                            trace_id,
+                        } => {
+                            engine.update_config(session_id, task_id, trace_id);
+                        }
                     }
                 }
             })
@@ -660,6 +690,15 @@ impl InferenceHandle {
             },
             join_handle,
         ))
+    }
+
+    /// Best-effort non-blocking update of correlation headers on the inference worker.
+    pub fn try_update_config(&self, session_id: String, task_id: String, trace_id: String) {
+        let _ = self.sender.try_send(InferenceCommand::UpdateConfig {
+            session_id,
+            task_id,
+            trace_id,
+        });
     }
 
     /// Acquires the exclusive session lease required to invoke `step()` or `reset()`.
@@ -747,7 +786,8 @@ impl Default for ChatTemplate {
 
 impl ChatTemplate {
     pub fn format_turn(&self, role: &str, content: &str) -> String {
-        format!("<|im_start|>{role}\n{content}<|im_end|>\n")
+        let safe_content = evr_engine::escape_chatml_delimiters(content);
+        format!("<|im_start|>{role}\n{safe_content}<|im_end|>\n")
     }
 
     pub fn open_turn(&self, role: &str) -> String {
@@ -765,7 +805,9 @@ pub struct LocalSparkAgent {
     evr_cfg: Option<evr_engine::EvrUniversalConfig>,
     workspace_root: Option<PathBuf>,
     conversation_started: AtomicBool,
+    last_static_envelope: std::sync::Mutex<Option<String>>,
     context_handler: Option<context::ContextHandler>,
+    context_manager: Option<std::sync::Mutex<context::ContextManager>>,
     viewport: Option<Arc<std::sync::Mutex<ui::TerminalViewport>>>,
 }
 
@@ -807,7 +849,9 @@ impl LocalSparkAgent {
             evr_cfg: None,
             workspace_root: None,
             conversation_started: AtomicBool::new(false),
+            last_static_envelope: std::sync::Mutex::new(None),
             context_handler: None,
+            context_manager: None,
             viewport: None,
         };
         agent.rebuild_system_prompt();
@@ -834,17 +878,35 @@ impl LocalSparkAgent {
         workspace_root: PathBuf,
     ) {
         self.rule_core.attach_workspace(&workspace_root);
+        let budget = context::ContextBudget::for_context_window(cfg.n_ctx, cfg.max_tokens);
+        let mgr = context::ContextManager::new(
+            workspace_root.clone(),
+            cfg.session_id.clone(),
+            budget,
+            cfg.auth_token.clone(),
+        );
         self.evr_cfg = Some(cfg);
         self.workspace_root = Some(workspace_root);
         self.context_handler = self
             .workspace_root
             .clone()
             .map(context::ContextHandler::new);
+        self.context_manager = Some(std::sync::Mutex::new(mgr));
         self.rebuild_system_prompt();
     }
 
     /// Updates per-task telemetry correlation without altering the static system/L0 prefix.
     pub fn update_task_config(&mut self, cfg: evr_engine::EvrUniversalConfig) {
+        if let Some(ref cm) = self.context_manager {
+            if let Ok(mut guard) = cm.lock() {
+                guard.set_session_id(cfg.session_id.clone());
+            }
+        }
+        self.inference.try_update_config(
+            cfg.session_id.clone(),
+            cfg.task_id.clone(),
+            cfg.trace_id.clone(),
+        );
         self.evr_cfg = Some(cfg);
     }
 
@@ -862,14 +924,20 @@ impl LocalSparkAgent {
         for tool in self.tools.values() {
             tool_manifest.push_str(&format!("- {}: {}\n", tool.name(), tool.description()));
         }
-        let l0_mem = self
-            .workspace_root
-            .as_deref()
-            .and_then(load_project_l0_memory)
-            .map(|m| format!("\nProject Memory (L0 .spark/memory.md):\n{m}\n"))
-            .unwrap_or_default();
+        // When ContextManager is active, `.spark/project-memory.md` and `.spark/memory.md` are
+        // loaded once into `assembled.project_memory`, counted in `project_memory_tokens`, and
+        // rendered in `[PROJECT MEMORY]` via `render_static_system_prompt`.
+        let l0_mem = if self.context_manager.is_none() {
+            self.workspace_root
+                .as_deref()
+                .and_then(load_project_l0_memory)
+                .map(|m| format!("\nProject Memory (L0 .spark/memory.md):\n{m}\n"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
 
-        // Keep system prompt + tool manifest + L0 memory byte-identical at prefix for warm KV cache hits.
+        // Keep system prompt + tool manifest byte-identical at prefix for warm KV cache hits.
         self.system_prompt = format!(
             "You are Local Spark, a private on-device agent.\n\
             Available Tools:\n{tool_manifest}{l0_mem}\n\
@@ -889,12 +957,13 @@ impl LocalSparkAgent {
             .context("Failed to reset inference engine")?;
         self.conversation_started.store(true, Ordering::SeqCst);
 
+        let (static_envelope, turn_body, _) = self.assemble_bounded_turn(goal, true, &cancel)?;
         let initial_delta = format!(
             "{}{}{}",
             self.template
-                .format_turn(self.template.system_role, &self.system_prompt),
+                .format_turn(self.template.system_role, &static_envelope),
             self.template
-                .format_turn(self.template.user_role, &self.user_turn(goal)),
+                .format_turn(self.template.user_role, &turn_body),
             self.template.open_turn(self.template.assistant_role)
         );
 
@@ -914,30 +983,43 @@ impl LocalSparkAgent {
         })
     }
 
-    /// Layer-1 multi-turn continuity for interactive REPL: does NOT call `inference.reset()`
-    /// between prompts, keeping the static system + L0 `.spark/memory.md` prefix byte-identical
-    /// so `evrd` KV cache stays warm while sliding-window history bounds token/char growth.
+    /// Layer-1 multi-turn continuity for interactive REPL with deterministic Rust ContextManager:
+    /// enforces token budgets, retrieves FTS5 evidence, and resets/compacts older turns only when
+    /// usage crosses the 75%/90% compaction thresholds or the static envelope (e.g. project memory) changes.
     pub async fn continue_turn<'a>(
         &'a self,
         goal: &str,
         cancel: Arc<AtomicBool>,
     ) -> Result<Session<'a>> {
         let inference = self.inference.acquire_session().await?;
-        let first_turn = !self.conversation_started.swap(true, Ordering::SeqCst);
+        let was_first = !self.conversation_started.swap(true, Ordering::SeqCst);
+        let (static_envelope, turn_body, needs_reset) =
+            self.assemble_bounded_turn(goal, was_first, &cancel)?;
 
-        let delta = if first_turn {
+        let send_full_envelope = if needs_reset && !was_first {
+            inference
+                .reset()
+                .await
+                .context("Failed to reset inference engine after context compaction")?;
+            true
+        } else {
+            was_first
+        };
+
+        let delta = if send_full_envelope {
             format!(
                 "{}{}{}",
                 self.template
-                    .format_turn(self.template.system_role, &self.system_prompt),
+                    .format_turn(self.template.system_role, &static_envelope),
                 self.template
-                    .format_turn(self.template.user_role, &self.user_turn(goal)),
+                    .format_turn(self.template.user_role, &turn_body),
                 self.template.open_turn(self.template.assistant_role)
             )
         } else {
             format!(
                 "{}{}",
-                self.template.format_turn(self.template.user_role, goal),
+                self.template
+                    .format_turn(self.template.user_role, &turn_body),
                 self.template.open_turn(self.template.assistant_role)
             )
         };
@@ -958,7 +1040,8 @@ impl LocalSparkAgent {
         })
     }
 
-    /// Explicitly clears multi-turn conversation history (e.g., REPL `/reset`).
+    /// Explicitly clears multi-turn conversation history and active task context (`/clear`),
+    /// without deleting persisted `.spark/sessions/*.jsonl` or `.spark/index.sqlite`.
     pub async fn reset_conversation(&self) -> Result<()> {
         let inference = self.inference.acquire_session().await?;
         inference
@@ -966,7 +1049,157 @@ impl LocalSparkAgent {
             .await
             .context("Failed to reset inference engine")?;
         self.conversation_started.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = self.last_static_envelope.lock() {
+            *guard = None;
+        }
+        if let Some(ref cm) = self.context_manager {
+            if let Ok(mut guard) = cm.lock() {
+                guard.clear_active_state();
+            }
+        }
         Ok(())
+    }
+
+    /// Switches active agent & ContextManager state to `session_id` (`/session load` or `/session new`),
+    /// resetting inference state, clearing prior recent turns, and loading only the target session's
+    /// persisted task memory.
+    pub async fn switch_session(&self, session_id: String) -> Result<()> {
+        let inference = self.inference.acquire_session().await?;
+        inference
+            .reset()
+            .await
+            .context("Failed to reset inference engine for session switch")?;
+        if let Some(ref cfg) = self.evr_cfg {
+            let _ = inference
+                .update_config(
+                    session_id.clone(),
+                    cfg.task_id.clone(),
+                    cfg.trace_id.clone(),
+                )
+                .await;
+        }
+        self.conversation_started.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = self.last_static_envelope.lock() {
+            *guard = None;
+        }
+        if let Some(ref cm) = self.context_manager {
+            if let Ok(mut guard) = cm.lock() {
+                guard.load_session(session_id);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn active_task_memory_json(&self) -> String {
+        if let Some(ref cm) = self.context_manager {
+            if let Ok(guard) = cm.lock() {
+                return serde_json::to_string_pretty(guard.active_task()).unwrap_or_default();
+            }
+        }
+        serde_json::to_string_pretty(&context::StructuredTaskMemory::default()).unwrap_or_default()
+    }
+
+    fn assemble_bounded_turn(
+        &self,
+        goal: &str,
+        include_recent_on_reset: bool,
+        cancel: &AtomicBool,
+    ) -> Result<(String, String, bool)> {
+        let Some(ref cm_mutex) = self.context_manager else {
+            return Ok((self.system_prompt.clone(), self.user_turn(goal), false));
+        };
+        let mut guard = cm_mutex
+            .lock()
+            .map_err(|_| anyhow!("ContextManager mutex poisoned"))?;
+        let policy_summary = self.rule_core.summary();
+        let evr_cfg_clone = self.evr_cfg.clone();
+        let summarizer_fn = move |prompt: &str| -> Result<String> {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(anyhow!("compaction summarizer cancelled"));
+            }
+            let Some(ref cfg) = evr_cfg_clone else {
+                return Err(anyhow!("no evr config"));
+            };
+            let url = format!("{}/v1/chat/completions", cfg.base_url.trim_end_matches('/'));
+            let req =
+                evr_engine::attach_auth(ureq::post(&url).timeout(Duration::from_secs(12)), cfg);
+            let val: serde_json::Value = req
+                .send_json(serde_json::json!({
+                    "model": cfg.model,
+                    "messages": [
+                        {"role": "system", "content": "Output strictly one valid JSON object matching StructuredTaskMemory."},
+                        {"role": "user", "content": prompt}
+                    ],
+                    "temperature": 0.0,
+                    "max_tokens": 384,
+                    "stream": false
+                }))?
+                .into_json()?;
+            val.get("choices")
+                .and_then(|c| c.as_array())
+                .and_then(|a| a.first())
+                .and_then(|c| c.get("message"))
+                .and_then(|m| m.get("content"))
+                .and_then(|s| s.as_str())
+                .map(str::to_string)
+                .ok_or_else(|| anyhow!("empty summarizer response"))
+        };
+
+        let mut assembled = guard.assemble_for_request(
+            &self.system_prompt,
+            &policy_summary,
+            goal,
+            Some(&summarizer_fn),
+            Some(cancel),
+        )?;
+        let static_envelope = context::render_static_system_prompt(
+            &assembled.system,
+            &assembled.policy,
+            &assembled.project_memory,
+        );
+        let envelope_changed = if let Ok(mut prev) = self.last_static_envelope.lock() {
+            let changed = prev.as_deref() != Some(static_envelope.as_str());
+            if changed {
+                *prev = Some(static_envelope.clone());
+            }
+            changed
+        } else {
+            false
+        };
+        let needs_reset = assembled.compacted_this_turn || envelope_changed;
+        if !needs_reset && !include_recent_on_reset {
+            // Live turns are already in EvrUniversalEngine's warm KV message buffer; avoid duplicating them.
+            assembled.recent_messages.clear();
+        }
+        Ok((
+            static_envelope,
+            context::render_turn_prompt(&assembled),
+            needs_reset,
+        ))
+    }
+
+    pub fn record_context_turn(
+        &self,
+        role: &str,
+        content: &str,
+        task_id: Option<&str>,
+        tools: &[session_store::ToolRecordSummary],
+    ) {
+        if let Some(ref cm) = self.context_manager {
+            if let Ok(mut guard) = cm.lock() {
+                guard.record_turn(role, content, task_id, tools);
+            }
+        }
+    }
+
+    pub fn promote_project_memory_fact(&self, fact: &str) -> Result<PathBuf> {
+        let Some(ref cm) = self.context_manager else {
+            return Err(anyhow!("ContextManager not initialized"));
+        };
+        let guard = cm
+            .lock()
+            .map_err(|_| anyhow!("ContextManager mutex poisoned"))?;
+        guard.promote_project_fact(fact)
     }
 
     fn user_turn(&self, goal: &str) -> String {
@@ -979,10 +1212,24 @@ impl LocalSparkAgent {
     }
 
     pub fn context_summary(&self) -> String {
+        if let Some(ref cm) = self.context_manager {
+            if let Ok(guard) = cm.lock() {
+                return guard.describe();
+            }
+        }
         self.context_handler
             .as_ref()
             .map(|handler| handler.describe())
             .unwrap_or_else(|| "not initialized".to_string())
+    }
+
+    pub fn context_detailed_status(&self) -> String {
+        if let Some(ref cm) = self.context_manager {
+            if let Ok(guard) = cm.lock() {
+                return guard.render_detailed_status();
+            }
+        }
+        self.context_summary()
     }
 
     pub fn tool_names(&self) -> Vec<&str> {
@@ -1186,7 +1433,10 @@ impl<'a> Session<'a> {
                         );
                         self.recorded_tools.push(session_store::ToolRecordSummary {
                             tool: tool_call.name.clone(),
-                            target: ui::summarize_tool_target(&tool_call.name, &tool_call.arguments),
+                            target: ui::summarize_tool_target(
+                                &tool_call.name,
+                                &tool_call.arguments,
+                            ),
                             policy: "denied".to_string(),
                             result: pre_decision.reason.clone(),
                         });
@@ -1252,7 +1502,10 @@ impl<'a> Session<'a> {
                                     }
                                     self.recorded_tools.push(session_store::ToolRecordSummary {
                                         tool: tool_call.name.clone(),
-                                        target: ui::summarize_tool_target(&tool_call.name, &tool_call.arguments),
+                                        target: ui::summarize_tool_target(
+                                            &tool_call.name,
+                                            &tool_call.arguments,
+                                        ),
                                         policy: "denied".to_string(),
                                         result: "operator rejected".to_string(),
                                     });
@@ -1396,7 +1649,8 @@ impl<'a> Session<'a> {
                     if !blocked_or_denied {
                         if tool_call.name == "web_search" && exec_ok == Some(true) {
                             self.web_search_succeeded = true;
-                            for (title, url) in extract_verified_urls_from_observation(&observation) {
+                            for (title, url) in extract_verified_urls_from_observation(&observation)
+                            {
                                 if !self.verified_search_sources.iter().any(|(_, u)| u == &url) {
                                     self.verified_search_sources.push((title, url));
                                 }
@@ -1409,7 +1663,10 @@ impl<'a> Session<'a> {
                         );
                         self.recorded_tools.push(session_store::ToolRecordSummary {
                             tool: tool_call.name.clone(),
-                            target: ui::summarize_tool_target(&tool_call.name, &tool_call.arguments),
+                            target: ui::summarize_tool_target(
+                                &tool_call.name,
+                                &tool_call.arguments,
+                            ),
                             policy: "allowed".to_string(),
                             result: summary.clone(),
                         });
@@ -1669,13 +1926,19 @@ fn build_agent_for_config(
         use_os_sandbox,
     )));
     agent.register_tool(Box::new(web_search::WebSearchTool::new()));
+    let custom_dir = custom_tools::resolve_tools_dir();
     agent.register_tool(Box::new(custom_tools::CreateCustomTool::new(
-        custom_tools::resolve_tools_dir(),
+        custom_dir.clone(),
     )));
+    agent.register_tool(Box::new(custom_tools::RunCustomTool::new(custom_dir)));
     Ok((agent, worker))
 }
 
-fn format_spark_header(workspace: &Path, cfg: &evr_engine::EvrUniversalConfig, context: &str) -> String {
+fn format_spark_header(
+    workspace: &Path,
+    cfg: &evr_engine::EvrUniversalConfig,
+    context: &str,
+) -> String {
     let path = workspace.display().to_string();
     let short_path = if path.chars().count() > 52 {
         format!(
@@ -1698,7 +1961,9 @@ fn format_spark_header(workspace: &Path, cfg: &evr_engine::EvrUniversalConfig, c
          │  ● READY   {:<57} │\n\
          ╰────────────────────────────────────────────────────────────────────────╯",
         cfg.model,
-        cfg.base_url.trim_start_matches("http://").trim_start_matches("https://"),
+        cfg.base_url
+            .trim_start_matches("http://")
+            .trim_start_matches("https://"),
         short_path,
         context
     )
@@ -1716,9 +1981,10 @@ fn format_spark_help() -> String {
         "│  /session load  restore session ID   /export        export md|jsonl    │",
         "│  /search <q>    deterministic search /search save   attach last search │",
         "│  /analyze       read-only proposals  /tools         custom tool studio │",
+        "│  /context       token budget & FTS5  /memory        project/task mem   │",
         "│  /debug         toggle debug/trace   /clear         clear visible view │",
         "│  /cancel        cancel active job    /dock          Fixed/Compact/Hide │",
-        "│  /rules         RuleCore policy      /context       context sources    │",
+        "│  /rules         RuleCore policy                                        │",
         "│  /probe         prompt-free probe    /quit          close spark        │",
         "╰────────────────────────────────────────────────────────────────────────╯",
     ]
@@ -1735,6 +2001,17 @@ fn format_spark_response(answer: &str, trace_id: &str, debug_mode: bool) -> Stri
     }
     out.push_str("╰────────────────────────────────────────────────────────────────────────╯");
     out
+}
+
+async fn wait_for_sigint(sig: &mut Option<tokio::signal::unix::Signal>) {
+    match sig {
+        Some(s) => {
+            if s.recv().await.is_none() {
+                std::future::pending::<()>().await;
+            }
+        }
+        None => wait_for_ctrl_c().await,
+    }
 }
 
 /// Waits for a fresh Ctrl-C signal. If signal registration fails, pends forever
@@ -1911,7 +2188,10 @@ async fn main() -> Result<()> {
     let runtime_backend_label = match &startup_model_check {
         ui::ModelSwitchDecision::Ready { native_status, .. } => native_status.clone(),
         ui::ModelSwitchDecision::Unavailable { .. } => {
-            eprintln!("\n{}", ui::render_model_switch_decision(&startup_model_check));
+            eprintln!(
+                "\n{}",
+                ui::render_model_switch_decision(&startup_model_check)
+            );
             return Ok(());
         }
     };
@@ -1943,9 +2223,8 @@ async fn main() -> Result<()> {
     let web_search_client = web_search::WebSearchTool::new();
     let mut last_search_report: Option<web_search::SearchReport> = None;
 
-    let is_tty = unsafe {
-        libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1
-    };
+    let is_tty =
+        unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 };
     let rail_stop = Arc::new(AtomicBool::new(false));
     let initial_dock = if is_tty && std::env::var("SPARK_NO_RAIL").as_deref() != Ok("1") {
         ui::DockMode::Fixed
@@ -1962,13 +2241,8 @@ async fn main() -> Result<()> {
         line_editor::enter_alt_screen_if_tty();
     }
 
-    let initial_snap = ui::StatusBarSnapshot::from_numops(
-        &evr_cfg.model,
-        &evr_cfg.trace_id,
-        "IDLE",
-        None,
-        true,
-    );
+    let initial_snap =
+        ui::StatusBarSnapshot::from_numops(&evr_cfg.model, &evr_cfg.trace_id, "IDLE", None, true);
     let viewport = Arc::new(std::sync::Mutex::new(ui::TerminalViewport::new(
         is_tty,
         initial_dock,
@@ -2000,9 +2274,9 @@ async fn main() -> Result<()> {
     );
 
     let native_mode_label = if std::env::var("EVR_NATIVE_MLX").as_deref() == Ok("1") {
-        format!("native MLX enabled (EVR_NATIVE_MLX=1 · {runtime_backend_label})")
+        format!("server-reported: {runtime_backend_label} (client requested EVR_NATIVE_MLX=1)")
     } else {
-        format!("standard ({runtime_backend_label})")
+        format!("server-reported: {runtime_backend_label}")
     };
     let tool_names = agent.tool_names();
     let export_dir_str = export_dir.display().to_string();
@@ -2024,6 +2298,8 @@ async fn main() -> Result<()> {
         readiness_label: &readiness_label,
     }));
 
+    let mut sigint_stream =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
     let mut task_counter: u64 = 0;
     loop {
         if line_editor::take_sigwinch_flag() {
@@ -2129,14 +2405,49 @@ async fn main() -> Result<()> {
                     ui_out(&session_store.render_history(history.entries()));
                 }
                 ui::SparkCommand::HistoryClear => {
-                    if confirm_at_prompt("  Clear saved input history (.spark/history)? [y/N]: ")? {
-                        if let Err(e) = history.clear() {
-                            ui_out(&format!("  [error] failed to clear history: {e}"));
-                        } else {
-                            ui_out("  [input history cleared]");
+                    if confirm_at_prompt(
+                        "  Archive and clear saved input history (.spark/history)? [y/N]: ",
+                    )? {
+                        match history.archive_and_clear() {
+                            Ok(Some(bak)) => ui_out(&format!(
+                                "  [input history archived to {} and cleared]",
+                                bak.display()
+                            )),
+                            Ok(None) => ui_out("  [input history cleared]"),
+                            Err(e) => ui_out(&format!("  [error] failed to clear history: {e}")),
                         }
                     } else {
                         ui_out("  [history clear cancelled]");
+                    }
+                }
+                ui::SparkCommand::Memory(args) => {
+                    let trimmed_mem = args.trim();
+                    if let Some(fact) = trimmed_mem.strip_prefix("add ") {
+                        let fact = fact.trim();
+                        if fact.is_empty() {
+                            ui_out("  Usage: /memory add <fact>");
+                        } else if confirm_at_prompt(
+                            "  Promote fact to .spark/project-memory.md? [y/N]: ",
+                        )? {
+                            match agent.promote_project_memory_fact(fact) {
+                                Ok(p) => ui_out(&format!("  Promoted fact to {}", p.display())),
+                                Err(e) => ui_out(&format!("  [memory error] {e}")),
+                            }
+                        } else {
+                            ui_out("  [memory promotion cancelled]");
+                        }
+                    } else {
+                        let pm = context::ProjectMemory::new(canon_ws.clone()).load_bounded(8192);
+                        let pm_view = if pm.trim().is_empty() {
+                            "(empty — use `/memory add <fact>` to promote durable project facts)"
+                        } else {
+                            pm.trim()
+                        };
+                        let tm_json = agent.active_task_memory_json();
+                        ui_out(&format!(
+                            "Project Memory (.spark/project-memory.md):\n{pm_view}\n\nStructured Task Memory (session '{}'):\n{tm_json}",
+                            evr_cfg.session_id
+                        ));
                     }
                 }
                 ui::SparkCommand::Session(sub_arg) => {
@@ -2151,6 +2462,13 @@ async fn main() -> Result<()> {
                             Ok(loaded) => {
                                 evr_cfg.session_id = loaded.session_id().to_string();
                                 session_store = loaded;
+                                if let Err(e) =
+                                    agent.switch_session(evr_cfg.session_id.clone()).await
+                                {
+                                    ui_out(&format!(
+                                        "  [session load warning] inference/context reset failed: {e}"
+                                    ));
+                                }
                                 if let Ok(mut vp) = viewport.lock() {
                                     vp.set_session_id(evr_cfg.session_id.clone());
                                 }
@@ -2164,14 +2482,13 @@ async fn main() -> Result<()> {
                         }
                     } else if sub_trimmed.eq_ignore_ascii_case("new") {
                         evr_cfg.trace_id = sandbox_cmd::generate_trace_id_hex32();
-                        evr_cfg.session_id =
-                            session_store::generate_session_id(&evr_cfg.trace_id);
+                        evr_cfg.session_id = session_store::generate_session_id(&evr_cfg.trace_id);
                         session_store = session_store::SessionStore::new(
                             session_dir.clone(),
                             evr_cfg.session_id.clone(),
                             evr_cfg.auth_token.clone(),
                         )?;
-                        let _ = agent.reset_conversation().await;
+                        let _ = agent.switch_session(evr_cfg.session_id.clone()).await;
                         if let Ok(mut vp) = viewport.lock() {
                             vp.set_session_id(evr_cfg.session_id.clone());
                         }
@@ -2180,10 +2497,9 @@ async fn main() -> Result<()> {
                             session_store.session_id()
                         ));
                     } else {
-                        ui_out(&session_store.render_session_info(
-                            &evr_cfg.model,
-                            &evr_cfg.trace_id,
-                        ));
+                        ui_out(
+                            &session_store.render_session_info(&evr_cfg.model, &evr_cfg.trace_id),
+                        );
                     }
                 }
                 ui::SparkCommand::Sessions => {
@@ -2213,50 +2529,45 @@ async fn main() -> Result<()> {
                         Err(e) => ui_out(&format!("  [error] failed to list sessions: {e}")),
                     }
                 }
-                ui::SparkCommand::Export(args) => {
-                    match session_store::parse_export_args(&args) {
-                        Ok(req) => match session_store::export_current_session(
-                            &session_store,
-                            &export_dir,
-                            &req,
-                            &evr_cfg.model,
-                            &evr_cfg.trace_id,
-                            false,
-                        ) {
-                            Ok(session_store::ExportOutcome::Written(p)) => {
-                                ui_event(&format!("exported -> {}", p.display()));
-                                ui_out(&format!("Exported session:\n{}", p.display()));
-                            }
-                            Ok(session_store::ExportOutcome::AlreadyExists(p)) => {
-                                ui_out(&format!("  Export already exists: {}", p.display()));
-                                if confirm_at_prompt("  Overwrite existing export? [y/N]: ")? {
-                                    match session_store::export_current_session(
-                                        &session_store,
-                                        &export_dir,
-                                        &req,
-                                        &evr_cfg.model,
-                                        &evr_cfg.trace_id,
-                                        true,
-                                    ) {
-                                        Ok(session_store::ExportOutcome::Written(p2)) => {
-                                            ui_event(&format!("exported -> {}", p2.display()));
-                                            ui_out(&format!(
-                                                "Exported session:\n{}",
-                                                p2.display()
-                                            ));
-                                        }
-                                        Ok(_) => {}
-                                        Err(e) => ui_out(&format!("  [export error] {e}")),
+                ui::SparkCommand::Export(args) => match session_store::parse_export_args(&args) {
+                    Ok(req) => match session_store::export_current_session(
+                        &session_store,
+                        &export_dir,
+                        &req,
+                        &evr_cfg.model,
+                        &evr_cfg.trace_id,
+                        false,
+                    ) {
+                        Ok(session_store::ExportOutcome::Written(p)) => {
+                            ui_event(&format!("exported -> {}", p.display()));
+                            ui_out(&format!("Exported session:\n{}", p.display()));
+                        }
+                        Ok(session_store::ExportOutcome::AlreadyExists(p)) => {
+                            ui_out(&format!("  Export already exists: {}", p.display()));
+                            if confirm_at_prompt("  Overwrite existing export? [y/N]: ")? {
+                                match session_store::export_current_session(
+                                    &session_store,
+                                    &export_dir,
+                                    &req,
+                                    &evr_cfg.model,
+                                    &evr_cfg.trace_id,
+                                    true,
+                                ) {
+                                    Ok(session_store::ExportOutcome::Written(p2)) => {
+                                        ui_event(&format!("exported -> {}", p2.display()));
+                                        ui_out(&format!("Exported session:\n{}", p2.display()));
                                     }
-                                } else {
-                                    ui_out("  [export cancelled]");
+                                    Ok(_) => {}
+                                    Err(e) => ui_out(&format!("  [export error] {e}")),
                                 }
+                            } else {
+                                ui_out("  [export cancelled]");
                             }
-                            Err(e) => ui_out(&format!("  [export error] {e}")),
-                        },
+                        }
                         Err(e) => ui_out(&format!("  [export error] {e}")),
-                    }
-                }
+                    },
+                    Err(e) => ui_out(&format!("  [export error] {e}")),
+                },
                 ui::SparkCommand::Search(args) => {
                     match web_search::parse_search_operator_action(&args) {
                         Ok(web_search::SearchOperatorAction::SaveLastToSession) => {
@@ -2280,7 +2591,9 @@ async fn main() -> Result<()> {
                                         result: format!("{} result(s)", rep.results.len()),
                                     }],
                                 });
-                                ui_out("  Saved last search results into active session transcript.");
+                                ui_out(
+                                    "  Saved last search results into active session transcript.",
+                                );
                             } else {
                                 ui_out("  No recent /search report to save. Run `/search <query>` first.");
                             }
@@ -2365,7 +2678,12 @@ async fn main() -> Result<()> {
                                     let status = if allowed { "ALLOWED" } else { "PENDING" };
                                     buf.push_str(&format!(
                                         "  - {} v{} [{}] ({}: {}) — {}\n",
-                                        m.name, m.version, status, m.runtime, m.entrypoint, m.description
+                                        m.name,
+                                        m.version,
+                                        status,
+                                        m.runtime,
+                                        m.entrypoint,
+                                        m.description
                                     ));
                                 }
                                 ui_out(buf.trim_end());
@@ -2379,14 +2697,21 @@ async fn main() -> Result<()> {
                             } else {
                                 match tools_registry.load_manifest(name) {
                                     Ok(m) => {
-                                        let allowed = tools_registry
-                                            .load_allowlist()
-                                            .allowed
-                                            .contains(&m.name);
+                                        let allowed = match tools_registry.load_allowlist() {
+                                            Ok(list) => list.is_allowed(&m.name),
+                                            Err(e) => {
+                                                ui_out(&format!("  [tools error] {e}"));
+                                                continue;
+                                            }
+                                        };
                                         ui_out(&format!(
                                             "Tool manifest: {} [{}]\n{}",
                                             m.name,
-                                            if allowed { "ALLOWED" } else { "NOT ALLOWLISTED" },
+                                            if allowed {
+                                                "ALLOWED"
+                                            } else {
+                                                "NOT ALLOWLISTED"
+                                            },
                                             serde_json::to_string_pretty(&m).unwrap_or_default()
                                         ));
                                     }
@@ -2405,9 +2730,13 @@ async fn main() -> Result<()> {
                                 );
                                 if confirm_at_prompt(&q)? {
                                     match tools_registry.allow_tool(&m.name) {
-                                        Ok(()) => {
-                                            ui_out(&format!("  Allowlisted custom tool '{}'.", m.name))
-                                        }
+                                        Ok(entry) => ui_out(&format!(
+                                            "  Allowlisted custom tool '{}' (manifest_sha256={}, script_sha256={}, allow_network={}).",
+                                            m.name,
+                                            &entry.manifest_sha256[..12],
+                                            &entry.script_sha256[..12],
+                                            entry.allow_network
+                                        )),
                                         Err(e) => ui_out(&format!("  [tools error] {e}")),
                                     }
                                 } else {
@@ -2425,7 +2754,9 @@ async fn main() -> Result<()> {
                                 ui_out("  Usage: /tools revoke <name>");
                             } else {
                                 match tools_registry.revoke_tool(name) {
-                                    Ok(true) => ui_out(&format!("  Revoked '{name}' from allowlist.")),
+                                    Ok(true) => {
+                                        ui_out(&format!("  Revoked '{name}' from allowlist."))
+                                    }
                                     Ok(false) => {
                                         ui_out(&format!("  '{name}' was not on the allowlist."))
                                     }
@@ -2461,10 +2792,16 @@ async fn main() -> Result<()> {
                                                 buf.push_str(&format!("\n  failure: {reason}"));
                                             }
                                             if !out.stdout.trim().is_empty() {
-                                                buf.push_str(&format!("\n{}", out.stdout.trim_end()));
+                                                buf.push_str(&format!(
+                                                    "\n{}",
+                                                    out.stdout.trim_end()
+                                                ));
                                             }
                                             if !out.stderr.trim().is_empty() {
-                                                buf.push_str(&format!("\n{}", out.stderr.trim_end()));
+                                                buf.push_str(&format!(
+                                                    "\n{}",
+                                                    out.stderr.trim_end()
+                                                ));
                                             }
                                             ui_out(&buf);
                                         }
@@ -2507,7 +2844,9 @@ async fn main() -> Result<()> {
                     }
                 }
                 ui::SparkCommand::Usage => {
-                    ui_out(&evr_engine::EvrUniversalEngine::fetch_usage_summary(&evr_cfg));
+                    ui_out(&evr_engine::EvrUniversalEngine::fetch_usage_summary(
+                        &evr_cfg,
+                    ));
                 }
                 ui::SparkCommand::Config => {
                     ui_out(&format!(
@@ -2527,7 +2866,7 @@ async fn main() -> Result<()> {
                     ui_out(&format!("  [RuleCore] {}", agent.rule_core.summary()));
                 }
                 ui::SparkCommand::Context => {
-                    ui_out(&format!("  [context] {}", agent.context_summary()));
+                    ui_out(&agent.context_detailed_status());
                 }
                 ui::SparkCommand::Probe => {
                     ui_out(&format!(
@@ -2651,6 +2990,7 @@ async fn main() -> Result<()> {
         task_counter += 1;
         evr_cfg.task_id = format!("{}_t{}", evr_cfg.session_id, task_counter);
         agent.update_task_config(evr_cfg.clone());
+        let active_task_id = evr_cfg.task_id.clone();
         evr_engine::EvrUniversalEngine::publish_event(
             &evr_cfg,
             "task.started",
@@ -2681,7 +3021,7 @@ async fn main() -> Result<()> {
 
         let mut outcome = run_with_interrupt(
             session.run_until_yield(10),
-            wait_for_ctrl_c(),
+            wait_for_sigint(&mut sigint_stream),
             &mut controller,
             &shared_state,
         )
@@ -2700,7 +3040,7 @@ async fn main() -> Result<()> {
                 line_editor::ReadOutcome::Line(ans) => {
                     outcome = run_with_interrupt(
                         session.resume(ans.trim(), 10),
-                        wait_for_ctrl_c(),
+                        wait_for_sigint(&mut sigint_stream),
                         &mut controller,
                         &shared_state,
                     )
@@ -2736,12 +3076,20 @@ async fn main() -> Result<()> {
                     session.verifier_name(),
                 );
                 controller.mark_done(&job_id);
+                let clean_ans = ui::render_final_answer(&ans, &evr_cfg.trace_id, false);
+                agent.record_context_turn("user", trimmed, Some(&active_task_id), &[]);
+                agent.record_context_turn(
+                    "assistant",
+                    &clean_ans,
+                    Some(&active_task_id),
+                    &recorded_tools,
+                );
                 let _ = session_store.append(session_store::SessionRecord {
                     timestamp: session_store::now_iso_utc(),
                     session_id: evr_cfg.session_id.clone(),
                     job_id: Some(job_id.clone()),
                     role: "assistant".to_string(),
-                    content: ui::render_final_answer(&ans, &evr_cfg.trace_id, false),
+                    content: clean_ans,
                     model: evr_cfg.model.clone(),
                     trace_id: evr_cfg.trace_id.clone(),
                     finish_reason,
@@ -3868,6 +4216,7 @@ mod tests {
         let shared_model = Arc::new(std::sync::Mutex::new(cfg.model.clone()));
         let shared_state = Arc::new(std::sync::Mutex::new("IDLE".to_string()));
         let stop = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
 
         let reader_cfg = cfg.clone();
         let reader_model = shared_model.clone();
@@ -3886,10 +4235,14 @@ mod tests {
                 let line = ui::render_status_bar(&snap);
                 assert!(line.contains("SPARK // FORGE"));
                 count += 1;
+                if count == 1 {
+                    let _ = ready_tx.send(());
+                }
             }
             count
         });
 
+        ready_rx.recv().expect("reader thread must signal ready");
         let models = ["EVR-LUNI", "gguf/gemma-3-12b", "evr/evr-v3-200m-code"];
         for i in 0..300 {
             let next = models[i % models.len()];
@@ -3905,5 +4258,79 @@ mod tests {
             .join()
             .expect("telemetry reader thread must not panic");
         assert!(reads > 0);
+    }
+
+    #[tokio::test]
+    async fn test_project_memory_included_in_outgoing_request() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let spark_dir = ws.path().join(".spark");
+        std::fs::create_dir_all(&spark_dir)?;
+        std::fs::write(
+            spark_dir.join("project-memory.md"),
+            "# Project Memory\n- MUST_APPEAR_IN_OUTGOING_PROMPT_42\n",
+        )?;
+
+        struct CapturingEngine {
+            deltas: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+        impl InferenceEngine for CapturingEngine {
+            fn init(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn step_generate(
+                &mut self,
+                user_side_delta: &str,
+                _sampling: &SamplingConfig,
+                _cancel: &AtomicBool,
+            ) -> Result<GenerationResult> {
+                self.deltas
+                    .lock()
+                    .unwrap()
+                    .push(user_side_delta.to_string());
+                Ok(GenerationResult {
+                    text: r#"{"action": "final_answer", "payload": "ok"}"#.into(),
+                    stop_reason: StopReason::EndOfTurn,
+                    prompt_tokens: 50,
+                    generated_tokens: 8,
+                })
+            }
+            fn reset(&mut self) {}
+            fn n_ctx(&self) -> usize {
+                4096
+            }
+            fn n_past(&self) -> usize {
+                0
+            }
+        }
+
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (handle, _worker) = InferenceHandle::spawn(CapturingEngine {
+            deltas: captured.clone(),
+        })?;
+        let mut agent = LocalSparkAgent::new(handle);
+        let mut cfg = evr_engine::EvrUniversalConfig::default();
+        cfg.session_id = "session-pm-check".into();
+        cfg.n_ctx = 4096;
+        cfg.max_tokens = 512;
+        agent.set_telemetry_config(cfg, ws.path().to_path_buf());
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut session = agent.continue_turn("hello", cancel).await?;
+        assert_eq!(
+            session.run_until_yield(2).await?,
+            AgentOutcome::Success("ok".into())
+        );
+
+        let deltas = captured.lock().unwrap();
+        assert!(!deltas.is_empty());
+        assert!(
+            deltas[0].contains("[PROJECT MEMORY]"),
+            "outgoing prompt must include [PROJECT MEMORY] header"
+        );
+        assert!(
+            deltas[0].contains("MUST_APPEAR_IN_OUTGOING_PROMPT_42"),
+            "outgoing prompt must contain .spark/project-memory.md content"
+        );
+        Ok(())
     }
 }
