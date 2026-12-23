@@ -1,7 +1,11 @@
 pub mod context;
+pub mod custom_tools;
 pub mod evr_engine;
+pub mod line_editor;
 pub mod rule_core;
 pub mod sandbox_cmd;
+pub mod self_analyze;
+pub mod session_store;
 pub mod ui;
 pub mod web_search;
 
@@ -16,7 +20,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Mutex, OwnedMutexGuard};
@@ -762,6 +766,7 @@ pub struct LocalSparkAgent {
     workspace_root: Option<PathBuf>,
     conversation_started: AtomicBool,
     context_handler: Option<context::ContextHandler>,
+    viewport: Option<Arc<std::sync::Mutex<ui::TerminalViewport>>>,
 }
 
 const MAX_L0_MEMORY_BYTES: usize = 1200;
@@ -803,9 +808,24 @@ impl LocalSparkAgent {
             workspace_root: None,
             conversation_started: AtomicBool::new(false),
             context_handler: None,
+            viewport: None,
         };
         agent.rebuild_system_prompt();
         agent
+    }
+
+    pub fn set_viewport(&mut self, vp: Option<Arc<std::sync::Mutex<ui::TerminalViewport>>>) {
+        self.viewport = vp;
+    }
+
+    pub fn emit_ui_block(&self, text: &str) {
+        if let Some(ref vp) = self.viewport {
+            if let Ok(mut guard) = vp.lock() {
+                guard.push_block(text);
+                return;
+            }
+        }
+        println!("{text}");
     }
 
     pub fn set_telemetry_config(
@@ -853,6 +873,7 @@ impl LocalSparkAgent {
         self.system_prompt = format!(
             "You are Local Spark, a private on-device agent.\n\
             Available Tools:\n{tool_manifest}{l0_mem}\n\
+            Truthfulness Rule: Never claim that you searched the web or cite live web results unless web_search ran and succeeded in this turn; if web_search fails or is unavailable, state 'Search unavailable' without fabricating citations.\n\
             Output strictly a single JSON object matching one of these shapes:\n\
             {{\"action\": \"call_tool\", \"payload\": {{\"name\": \"<name>\", \"arguments\": {{...}}}}}}\n\
             {{\"action\": \"ask_user\", \"payload\": \"<question>\"}}\n\
@@ -884,6 +905,12 @@ impl LocalSparkAgent {
             next_user_delta: initial_delta,
             last_verifier_outcome: None,
             last_verifier_name: None,
+            last_prompt_tokens: None,
+            last_completion_tokens: None,
+            last_finish_reason: None,
+            recorded_tools: Vec::new(),
+            web_search_succeeded: false,
+            verified_search_sources: Vec::new(),
         })
     }
 
@@ -922,6 +949,12 @@ impl LocalSparkAgent {
             next_user_delta: delta,
             last_verifier_outcome: None,
             last_verifier_name: None,
+            last_prompt_tokens: None,
+            last_completion_tokens: None,
+            last_finish_reason: None,
+            recorded_tools: Vec::new(),
+            web_search_succeeded: false,
+            verified_search_sources: Vec::new(),
         })
     }
 
@@ -951,6 +984,10 @@ impl LocalSparkAgent {
             .map(|handler| handler.describe())
             .unwrap_or_else(|| "not initialized".to_string())
     }
+
+    pub fn tool_names(&self) -> Vec<&str> {
+        self.tools.keys().map(String::as_str).collect()
+    }
 }
 
 pub struct Session<'a> {
@@ -960,6 +997,12 @@ pub struct Session<'a> {
     next_user_delta: String,
     last_verifier_outcome: Option<bool>,
     last_verifier_name: Option<String>,
+    last_prompt_tokens: Option<usize>,
+    last_completion_tokens: Option<usize>,
+    last_finish_reason: Option<String>,
+    recorded_tools: Vec<session_store::ToolRecordSummary>,
+    web_search_succeeded: bool,
+    verified_search_sources: Vec<(String, String)>,
 }
 
 impl<'a> Session<'a> {
@@ -971,6 +1014,22 @@ impl<'a> Session<'a> {
 
     pub fn verifier_name(&self) -> Option<&str> {
         self.last_verifier_name.as_deref()
+    }
+
+    pub fn last_prompt_tokens(&self) -> Option<usize> {
+        self.last_prompt_tokens
+    }
+
+    pub fn last_completion_tokens(&self) -> Option<usize> {
+        self.last_completion_tokens
+    }
+
+    pub fn last_finish_reason(&self) -> Option<&str> {
+        self.last_finish_reason.as_deref()
+    }
+
+    pub fn recorded_tools(&self) -> &[session_store::ToolRecordSummary] {
+        &self.recorded_tools
     }
     pub async fn run_until_yield(&mut self, max_iterations: usize) -> Result<AgentOutcome> {
         for _step in 1..=max_iterations {
@@ -987,6 +1046,14 @@ impl<'a> Session<'a> {
                     Duration::from_secs(60),
                 )
                 .await?;
+
+            if gen_result.prompt_tokens > 0 {
+                self.last_prompt_tokens = Some(gen_result.prompt_tokens);
+            }
+            if gen_result.generated_tokens > 0 {
+                self.last_completion_tokens = Some(gen_result.generated_tokens);
+            }
+            self.last_finish_reason = Some(format!("{:?}", gen_result.stop_reason));
 
             if gen_result.stop_reason == StopReason::Cancelled {
                 return Ok(AgentOutcome::Cancelled);
@@ -1035,7 +1102,12 @@ impl<'a> Session<'a> {
 
             match decision {
                 AgentDecision::FinalAnswer(answer) => {
-                    return Ok(AgentOutcome::Success(answer));
+                    let verified_answer = web_search::enforce_search_truthfulness(
+                        &answer,
+                        self.web_search_succeeded,
+                        &self.verified_search_sources,
+                    );
+                    return Ok(AgentOutcome::Success(verified_answer));
                 }
                 AgentDecision::AskUser(question) => {
                     return Ok(AgentOutcome::NeedsClarification(question));
@@ -1112,14 +1184,20 @@ impl<'a> Session<'a> {
                             "Execution blocked by RuleCore ({}): {}",
                             pre_decision.decision_id, pre_decision.reason
                         );
-                        eprintln!(
+                        self.recorded_tools.push(session_store::ToolRecordSummary {
+                            tool: tool_call.name.clone(),
+                            target: ui::summarize_tool_target(&tool_call.name, &tool_call.arguments),
+                            policy: "denied".to_string(),
+                            result: pre_decision.reason.clone(),
+                        });
+                        self.agent.emit_ui_block(&format!(
                             "\n{}",
                             ui::render_tool_denied(
                                 &tool_call.name,
                                 &tool_call.arguments,
                                 &pre_decision.reason
                             )
-                        );
+                        ));
                         self.next_user_delta = format!(
                             "{}{}",
                             self.agent.template.format_turn(
@@ -1172,14 +1250,20 @@ impl<'a> Session<'a> {
                                             }),
                                         );
                                     }
-                                    eprintln!(
+                                    self.recorded_tools.push(session_store::ToolRecordSummary {
+                                        tool: tool_call.name.clone(),
+                                        target: ui::summarize_tool_target(&tool_call.name, &tool_call.arguments),
+                                        policy: "denied".to_string(),
+                                        result: "operator rejected".to_string(),
+                                    });
+                                    self.agent.emit_ui_block(&format!(
                                         "\n{}",
                                         ui::render_tool_denied(
                                             &tool_call.name,
                                             &tool_call.arguments,
                                             "operator rejected"
                                         )
-                                    );
+                                    ));
                                     "Tool execution rejected by user.".to_string()
                                 } else if self.cancel.load(Ordering::Relaxed) {
                                     return Ok(AgentOutcome::Cancelled);
@@ -1310,12 +1394,26 @@ impl<'a> Session<'a> {
                     };
 
                     if !blocked_or_denied {
+                        if tool_call.name == "web_search" && exec_ok == Some(true) {
+                            self.web_search_succeeded = true;
+                            for (title, url) in extract_verified_urls_from_observation(&observation) {
+                                if !self.verified_search_sources.iter().any(|(_, u)| u == &url) {
+                                    self.verified_search_sources.push((title, url));
+                                }
+                            }
+                        }
                         let summary = ui::summarize_tool_result(
                             &tool_call.name,
                             exec_ok == Some(true),
                             &observation,
                         );
-                        println!(
+                        self.recorded_tools.push(session_store::ToolRecordSummary {
+                            tool: tool_call.name.clone(),
+                            target: ui::summarize_tool_target(&tool_call.name, &tool_call.arguments),
+                            policy: "allowed".to_string(),
+                            result: summary.clone(),
+                        });
+                        self.agent.emit_ui_block(&format!(
                             "\n{}",
                             ui::render_tool_execution(
                                 &tool_call.name,
@@ -1323,7 +1421,7 @@ impl<'a> Session<'a> {
                                 "allowed",
                                 &summary
                             )
-                        );
+                        ));
                         if let Some(cfg) = &self.agent.evr_cfg {
                             let elapsed_ms = t_start.elapsed().as_secs_f64() * 1000.0;
                             let meta = completed_meta.unwrap_or_else(|| {
@@ -1397,6 +1495,7 @@ impl<'a> Session<'a> {
         let args_pretty = serde_json::to_string_pretty(&tool.arguments)
             .unwrap_or_else(|_| tool.arguments.to_string());
         let cancel = self.cancel.clone();
+        let vp = self.agent.viewport.clone();
 
         tokio::select! {
             res = tokio::task::spawn_blocking(move || {
@@ -1406,11 +1505,18 @@ impl<'a> Session<'a> {
                     eprintln!("[SECURITY AUDIT] Non-TTY stdin rejected execution of '{name}' (fail-closed).");
                     return Ok(false);
                 }
-                print!("\n[SECURITY AUDIT] Authorize execution of '{name}' with arguments:\n{args_pretty}\nAllow? [y/N]: ");
-                io::stdout().flush().map_err(|e| anyhow!("{e}"))?;
-                let mut input = String::new();
-                io::stdin().read_line(&mut input).map_err(|e| anyhow!("{e}"))?;
-                Ok(input.trim().eq_ignore_ascii_case("y"))
+                let audit_msg = format!("\n[SECURITY AUDIT] Authorize execution of '{name}' with arguments:\n{args_pretty}");
+                if let Some(ref vp_arc) = vp {
+                    if let Ok(mut guard) = vp_arc.lock() {
+                        guard.push_block(&audit_msg);
+                    }
+                    let vp_for_row = vp_arc.clone();
+                    return line_editor::read_confirmation_at("  Allow execution? [y/N]: ", move || {
+                        vp_for_row.lock().ok().and_then(|g| g.input_row())
+                    });
+                }
+                println!("{audit_msg}");
+                line_editor::read_confirmation("Allow? [y/N]: ")
             }) => {
                 res.map_err(|e| anyhow!("Approval task panicked: {e}"))?
             }
@@ -1422,11 +1528,33 @@ impl<'a> Session<'a> {
                 Ok(false)
             }
             _ = tokio::time::sleep(Duration::from_secs(60)) => {
-                eprintln!("\n[SECURITY AUDIT] Approval request timed out after 60s.");
+                self.agent.emit_ui_block("\n[SECURITY AUDIT] Approval request timed out after 60s.");
                 Ok(false)
             }
         }
     }
+}
+
+fn extract_verified_urls_from_observation(obs: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut last_title = String::from("Source");
+    for line in obs.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            if let Some(close) = t.find(']') {
+                let title = t[close + 1..].trim();
+                if !title.is_empty() {
+                    last_title = title.to_string();
+                }
+            }
+        } else if let Some(url) = t.strip_prefix("url:") {
+            let u = url.trim();
+            if u.starts_with("http://") || u.starts_with("https://") {
+                out.push((last_title.clone(), u.to_string()));
+            }
+        }
+    }
+    out
 }
 
 // ==========================================
@@ -1541,10 +1669,13 @@ fn build_agent_for_config(
         use_os_sandbox,
     )));
     agent.register_tool(Box::new(web_search::WebSearchTool::new()));
+    agent.register_tool(Box::new(custom_tools::CreateCustomTool::new(
+        custom_tools::resolve_tools_dir(),
+    )));
     Ok((agent, worker))
 }
 
-fn print_spark_header(workspace: &Path, cfg: &evr_engine::EvrUniversalConfig, context: &str) {
+fn format_spark_header(workspace: &Path, cfg: &evr_engine::EvrUniversalConfig, context: &str) -> String {
     let path = workspace.display().to_string();
     let short_path = if path.chars().count() > 52 {
         format!(
@@ -1560,33 +1691,50 @@ fn print_spark_header(workspace: &Path, cfg: &evr_engine::EvrUniversalConfig, co
     } else {
         path
     };
-    println!("\n\x1b[38;5;214m╭─\x1b[1;38;5;220m ⚡ LOCAL SPARK\x1b[0m \x1b[38;5;172m/ RUST FORGE\x1b[38;5;214m ────────────────────────────────╮\x1b[0m");
-    println!("\x1b[38;5;214m│\x1b[0m  \x1b[38;5;246mMODEL\x1b[0m  \x1b[38;5;220m{:<18}\x1b[0m \x1b[38;5;246mSERVER\x1b[0m \x1b[38;5;220m{:<25}\x1b[0m \x1b[38;5;214m│\x1b[0m", cfg.model, cfg.base_url.trim_start_matches("http://").trim_start_matches("https://"));
-    println!("\x1b[38;5;214m│\x1b[0m  \x1b[38;5;246mWORKSPACE\x1b[0m {short_path:<52} \x1b[38;5;214m│\x1b[0m");
-    println!("\x1b[38;5;214m│\x1b[0m  \x1b[38;5;172m● READY\x1b[0m   \x1b[38;5;246m{context}\x1b[0m  \x1b[38;5;214m│\x1b[0m");
-    println!("\x1b[38;5;214m╰────────────────────────────────────────────────────────────────────────╯\x1b[0m");
+    format!(
+        "╭─ ⚡ LOCAL SPARK / RUST FORGE ───────────────────────────────────────────╮\n\
+         │  MODEL     {:<22} SERVER {:<27} │\n\
+         │  WORKSPACE {:<57} │\n\
+         │  ● READY   {:<57} │\n\
+         ╰────────────────────────────────────────────────────────────────────────╯",
+        cfg.model,
+        cfg.base_url.trim_start_matches("http://").trim_start_matches("https://"),
+        short_path,
+        context
+    )
 }
 
-fn print_spark_help() {
-    println!("\n\x1b[38;5;214m╭─\x1b[1;38;5;220m SPARK // COMMANDS\x1b[0m \x1b[38;5;214m───────────────────────────────────────────────────╮\x1b[0m");
-    println!("\x1b[38;5;214m│\x1b[0m  \x1b[38;5;220m/help\x1b[0m       show commands       \x1b[38;5;220m/models\x1b[0m     list models             \x1b[38;5;214m│\x1b[0m");
-    println!("\x1b[38;5;214m│\x1b[0m  \x1b[38;5;220m/model <id>\x1b[0m safe model switch   \x1b[38;5;220m/status\x1b[0m     live telemetry          \x1b[38;5;214m│\x1b[0m");
-    println!("\x1b[38;5;214m│\x1b[0m  \x1b[38;5;220m/health\x1b[0m     EVR health check    \x1b[38;5;220m/usage\x1b[0m      token & speed usage     \x1b[38;5;214m│\x1b[0m");
-    println!("\x1b[38;5;214m│\x1b[0m  \x1b[38;5;220m/trace\x1b[0m      trace & replay URL  \x1b[38;5;220m/config\x1b[0m     active client config    \x1b[38;5;214m│\x1b[0m");
-    println!("\x1b[38;5;214m│\x1b[0m  \x1b[38;5;220m/debug\x1b[0m      toggle debug/trace  \x1b[38;5;220m/clear\x1b[0m      clear conversation      \x1b[38;5;214m│\x1b[0m");
-    println!("\x1b[38;5;214m│\x1b[0m  \x1b[38;5;220m/cancel\x1b[0m     cancel active job   \x1b[38;5;220m/dock\x1b[0m       toggle live status bar  \x1b[38;5;214m│\x1b[0m");
-    println!("\x1b[38;5;214m│\x1b[0m  \x1b[38;5;220m/rules\x1b[0m      RuleCore status     \x1b[38;5;220m/context\x1b[0m    context sources         \x1b[38;5;214m│\x1b[0m");
-    println!("\x1b[38;5;214m│\x1b[0m  \x1b[38;5;220m/probe\x1b[0m      prompt-free probe   \x1b[38;5;220m/quit\x1b[0m       close spark             \x1b[38;5;214m│\x1b[0m");
-    println!("\x1b[38;5;214m╰────────────────────────────────────────────────────────────────────────╯\x1b[0m");
+fn format_spark_help() -> String {
+    [
+        "╭─ SPARK // COMMANDS ────────────────────────────────────────────────────╮",
+        "│  /help          show commands        /models        list models        │",
+        "│  /model <id>    safe model switch    /status        live telemetry     │",
+        "│  /health        EVR health check     /usage         token & speed      │",
+        "│  /trace         trace & replay URL   /config        active config      │",
+        "│  /history       transcript & inputs  /history clear clear input hist   │",
+        "│  /session       active session info  /sessions      list saved JSONLs  │",
+        "│  /session load  restore session ID   /export        export md|jsonl    │",
+        "│  /search <q>    deterministic search /search save   attach last search │",
+        "│  /analyze       read-only proposals  /tools         custom tool studio │",
+        "│  /debug         toggle debug/trace   /clear         clear visible view │",
+        "│  /cancel        cancel active job    /dock          Fixed/Compact/Hide │",
+        "│  /rules         RuleCore policy      /context       context sources    │",
+        "│  /probe         prompt-free probe    /quit          close spark        │",
+        "╰────────────────────────────────────────────────────────────────────────╯",
+    ]
+    .join("\n")
 }
 
-fn print_spark_response(answer: &str, trace_id: &str, debug_mode: bool) {
+fn format_spark_response(answer: &str, trace_id: &str, debug_mode: bool) -> String {
     let rendered = ui::render_final_answer(answer, trace_id, debug_mode);
-    println!("\n\x1b[38;5;214m╭─\x1b[1;38;5;220m SPARK\x1b[0m \x1b[38;5;214m───────────────────────────────────────────────────────────────╮\x1b[0m");
+    let mut out = String::from(
+        "╭─ SPARK ────────────────────────────────────────────────────────────────╮\n",
+    );
     for line in rendered.lines() {
-        println!("\x1b[38;5;214m│\x1b[0m {line}");
+        out.push_str(&format!("│ {line}\n"));
     }
-    println!("\x1b[38;5;214m╰────────────────────────────────────────────────────────────────────────╯\x1b[0m");
+    out.push_str("╰────────────────────────────────────────────────────────────────────────╯");
+    out
 }
 
 /// Waits for a fresh Ctrl-C signal. If signal registration fails, pends forever
@@ -1656,6 +1804,12 @@ where
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.len() == 1 && matches!(raw_args[0].as_str(), "--version" | "-V") {
+        println!("local-spark-agent {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
     let workspace = std::env::current_dir()?;
     let canon_ws = workspace.canonicalize()?;
     let sandbox = Arc::new(PathSandbox::new(&canon_ws)?);
@@ -1664,7 +1818,6 @@ async fn main() -> Result<()> {
         .unwrap_or(true);
 
     let mut evr_cfg = evr_engine::EvrUniversalConfig::default();
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let force_repl = raw_args.is_empty() || (raw_args.len() == 1 && raw_args[0] == "--repl");
 
     if !force_repl {
@@ -1717,17 +1870,24 @@ async fn main() -> Result<()> {
     }
 
     // Interactive daily-driver `spark` REPL — Operator Interface
+    line_editor::install_terminal_panic_hook();
+    line_editor::install_sigwinch_handler();
+
+    // Assign human-readable date-stamped session ID (`session-YYYY-MM-DD-<trace8>`)
+    evr_cfg.session_id = session_store::generate_session_id(&evr_cfg.trace_id);
+
     println!("{}", ui::render_startup_connecting(&evr_cfg.base_url));
-    match evr_engine::EvrUniversalEngine::wait_for_readiness(
+    if evr_cfg.auth_token.is_none() {
+        eprintln!("\n{}", ui::render_evr_auth_error(&evr_cfg.base_url));
+        return Ok(());
+    }
+    let readiness_label = match evr_engine::EvrUniversalEngine::wait_for_readiness(
         &evr_cfg,
         3,
         Duration::from_millis(500),
     ) {
-        ui::ReadinessOutcome::Ready { .. } => {
-            println!(
-                "{}",
-                ui::render_startup_connected(&evr_cfg.model, true, true)
-            );
+        ui::ReadinessOutcome::Ready { model_count, .. } => {
+            format!("ready ({model_count} model(s) advertised)")
         }
         ui::ReadinessOutcome::AuthError { endpoint } => {
             eprintln!("\n{}", ui::render_evr_auth_error(&endpoint));
@@ -1737,7 +1897,28 @@ async fn main() -> Result<()> {
             eprintln!("\n{}", ui::render_evr_unavailable(&endpoint));
             return Ok(());
         }
-    }
+    };
+
+    // Verify selected startup model exists and is compatible (never silently fallback)
+    let advertised_models = match evr_engine::EvrUniversalEngine::list_model_entries(&evr_cfg) {
+        Ok(entries) => entries,
+        Err(_) => {
+            eprintln!("\n{}", ui::render_evr_unavailable(&evr_cfg.base_url));
+            return Ok(());
+        }
+    };
+    let startup_model_check = ui::evaluate_model_switch(&evr_cfg.model, &advertised_models);
+    let runtime_backend_label = match &startup_model_check {
+        ui::ModelSwitchDecision::Ready { native_status, .. } => native_status.clone(),
+        ui::ModelSwitchDecision::Unavailable { .. } => {
+            eprintln!("\n{}", ui::render_model_switch_decision(&startup_model_check));
+            return Ok(());
+        }
+    };
+    println!(
+        "{}",
+        ui::render_startup_connected(&evr_cfg.model, true, true)
+    );
 
     let (mut agent, mut _worker) =
         match build_agent_for_config(&evr_cfg, &sandbox, &canon_ws, use_os_sandbox) {
@@ -1747,158 +1928,635 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
         };
-    let is_tty = unsafe { libc::isatty(libc::STDOUT_FILENO) == 1 };
+
+    let history_path = line_editor::InputHistory::resolve_default_path(&canon_ws);
+    let mut history = line_editor::InputHistory::load(history_path.clone());
+    let session_dir = session_store::SessionStore::resolve_default_dir(&canon_ws);
+    let mut session_store = session_store::SessionStore::new(
+        session_dir.clone(),
+        evr_cfg.session_id.clone(),
+        evr_cfg.auth_token.clone(),
+    )?;
+    let export_dir = session_store::resolve_export_dir();
+    let tools_dir = custom_tools::resolve_tools_dir();
+    let tools_registry = custom_tools::CustomToolsRegistry::new(tools_dir.clone());
+    let web_search_client = web_search::WebSearchTool::new();
+    let mut last_search_report: Option<web_search::SearchReport> = None;
+
+    let is_tty = unsafe {
+        libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1
+    };
     let rail_stop = Arc::new(AtomicBool::new(false));
-    let rail_dock = Arc::new(AtomicBool::new(
-        is_tty && std::env::var("SPARK_NO_RAIL").as_deref() != Ok("1"),
-    ));
+    let initial_dock = if is_tty && std::env::var("SPARK_NO_RAIL").as_deref() != Ok("1") {
+        ui::DockMode::Fixed
+    } else {
+        ui::DockMode::Hidden
+    };
+    let dock_mode = Arc::new(AtomicU8::new(initial_dock as u8));
     let shared_state = Arc::new(std::sync::Mutex::new("IDLE".to_string()));
     let shared_model = Arc::new(std::sync::Mutex::new(evr_cfg.model.clone()));
     let mut controller = ui::InteractionController::new();
     let mut debug_mode = std::env::var("SPARK_DEBUG").as_deref() == Ok("1");
 
-    if rail_dock.load(Ordering::Relaxed) {
-        print!("\x1b[2J\x1b[2;999r\x1b[2;1H");
-        let _ = io::stdout().flush();
+    if is_tty && initial_dock != ui::DockMode::Hidden {
+        line_editor::enter_alt_screen_if_tty();
     }
+
+    let initial_snap = ui::StatusBarSnapshot::from_numops(
+        &evr_cfg.model,
+        &evr_cfg.trace_id,
+        "IDLE",
+        None,
+        true,
+    );
+    let viewport = Arc::new(std::sync::Mutex::new(ui::TerminalViewport::new(
+        is_tty,
+        initial_dock,
+        evr_cfg.session_id.clone(),
+        initial_snap,
+    )));
+    agent.set_viewport(Some(viewport.clone()));
+
+    let ui_out = |text: &str| {
+        if let Ok(mut vp) = viewport.lock() {
+            vp.push_block(text);
+        } else {
+            println!("{text}");
+        }
+    };
+    let ui_event = |ev: &str| {
+        if let Ok(mut vp) = viewport.lock() {
+            vp.set_transient_event(ev);
+        }
+    };
+
     let _rail_handle = evr_engine::EvrUniversalEngine::spawn_forge_telemetry_rail(
         evr_cfg.clone(),
         rail_stop.clone(),
-        rail_dock.clone(),
+        dock_mode.clone(),
         shared_state.clone(),
         shared_model.clone(),
+        Some(viewport.clone()),
     );
 
-    print_spark_header(&canon_ws, &evr_cfg, &agent.context_summary());
+    let native_mode_label = if std::env::var("EVR_NATIVE_MLX").as_deref() == Ok("1") {
+        format!("native MLX enabled (EVR_NATIVE_MLX=1 · {runtime_backend_label})")
+    } else {
+        format!("standard ({runtime_backend_label})")
+    };
+    let tool_names = agent.tool_names();
+    let export_dir_str = export_dir.display().to_string();
+    let session_dir_str = session_dir.display().to_string();
+    let history_path_str = history_path.display().to_string();
+    ui_out(&format_spark_header(
+        &canon_ws,
+        &evr_cfg,
+        &agent.context_summary(),
+    ));
+    ui_out(&ui::render_startup_summary(&ui::StartupSummary {
+        endpoint: &evr_cfg.base_url,
+        model: &evr_cfg.model,
+        native_mode_label: &native_mode_label,
+        tools: &tool_names,
+        export_dir: &export_dir_str,
+        session_dir: &session_dir_str,
+        history_file: &history_path_str,
+        readiness_label: &readiness_label,
+    }));
 
     let mut task_counter: u64 = 0;
     loop {
-        let state_badge = controller.state().label();
-        print!("\n\x1b[1;38;5;214m  ⚡ spark\x1b[0m \x1b[38;5;244m[{state_badge}]\x1b[38;5;172m ›\x1b[0m ");
-        io::stdout().flush()?;
-        let mut line = String::new();
-        let n = io::stdin().read_line(&mut line)?;
-        if n == 0 {
-            break;
+        if line_editor::take_sigwinch_flag() {
+            if let Ok(mut vp) = viewport.lock() {
+                vp.handle_resize();
+            }
         }
+
+        let state_badge = controller.state().label();
+        let prompt = if ui::no_color_enabled() {
+            format!("  spark [{state_badge}] › ")
+        } else {
+            format!(
+                "\x1b[1;38;5;214m  ⚡ spark\x1b[0m \x1b[38;5;244m[{state_badge}]\x1b[38;5;172m ›\x1b[0m "
+            )
+        };
+        let prompt_vis = line_editor::visible_char_width(&prompt);
+        let vp_for_row = viewport.clone();
+        let vp_for_scroll = viewport.clone();
+        let read_res = line_editor::read_line_with_viewport(
+            &prompt,
+            prompt_vis,
+            move || vp_for_row.lock().ok().and_then(|g| g.input_row()),
+            &history,
+            move |action| {
+                if let Ok(mut vp) = vp_for_scroll.lock() {
+                    match action {
+                        line_editor::ViewportAction::ScrollUp(n) => vp.scroll_up(n),
+                        line_editor::ViewportAction::ScrollDown(n) => vp.scroll_down(n),
+                        line_editor::ViewportAction::Resize => vp.handle_resize(),
+                    }
+                }
+            },
+        )?;
+
+        let line = match read_res {
+            line_editor::ReadOutcome::Line(s) => s,
+            line_editor::ReadOutcome::Interrupted => {
+                ui_event("input cancelled (Ctrl-C) — IDLE");
+                if !is_tty {
+                    println!("  [input cancelled — IDLE]");
+                }
+                continue;
+            }
+            line_editor::ReadOutcome::Eof => break,
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
+        let _ = history.push(trimmed);
+        if is_tty {
+            ui_out(&format!("\n› {trimmed}"));
+        }
+
+        let confirm_at_prompt = |question: &str| -> Result<bool> {
+            let vp_r = viewport.clone();
+            line_editor::read_confirmation_at(question, move || {
+                vp_r.lock().ok().and_then(|g| g.input_row())
+            })
+        };
 
         if let Some(cmd) = ui::parse_operator_command(trimmed) {
             match cmd {
                 ui::SparkCommand::Quit => {
-                    println!("\x1b[38;5;246mSpark session closed.\x1b[0m");
+                    ui_out("Spark session closed.");
                     break;
                 }
-                ui::SparkCommand::Help => print_spark_help(),
+                ui::SparkCommand::Help => ui_out(&format_spark_help()),
                 ui::SparkCommand::Dock => {
-                    let next = !rail_dock.load(Ordering::Relaxed);
-                    rail_dock.store(next, Ordering::Relaxed);
-                    if next && is_tty {
-                        print!("\x1b[2;999r");
-                    } else if is_tty {
-                        print!("\x1b[r");
+                    let cur = ui::DockMode::from_u8(dock_mode.load(Ordering::Relaxed));
+                    let next = cur.next();
+                    dock_mode.store(next as u8, Ordering::Relaxed);
+                    if let Ok(mut vp) = viewport.lock() {
+                        vp.set_dock_mode(next);
                     }
-                    let _ = io::stdout().flush();
-                    println!(
-                        "  \x1b[38;5;214m[status bar {}]\x1b[0m",
-                        if next { "PINNED" } else { "HIDDEN" }
-                    );
+                    ui_out(&format!("  [diagnostics panel mode: {}]", next.label()));
                 }
                 ui::SparkCommand::Debug => {
                     debug_mode = !debug_mode;
-                    println!(
+                    if debug_mode {
+                        std::env::set_var("SPARK_DEBUG", "1");
+                    } else {
+                        std::env::remove_var("SPARK_DEBUG");
+                    }
+                    ui_out(&format!(
                         "  debug/trace rendering: {}",
                         if debug_mode { "ON" } else { "OFF" }
-                    );
+                    ));
                 }
                 ui::SparkCommand::Clear => {
                     if let Err(e) = agent.reset_conversation().await {
-                        eprintln!("  [error] failed to clear conversation: {e}");
+                        ui_out(&format!("  [error] failed to clear conversation: {e}"));
                     } else {
-                        println!("  \x1b[38;5;214m[conversation cleared]\x1b[0m");
+                        session_store.clear_visible();
+                        if let Ok(mut vp) = viewport.lock() {
+                            vp.clear_visible_transcript();
+                        }
+                        ui_out("  [visible transcript cleared — persisted session JSONL retained]");
+                    }
+                }
+                ui::SparkCommand::History => {
+                    ui_out(&session_store.render_history(history.entries()));
+                }
+                ui::SparkCommand::HistoryClear => {
+                    if confirm_at_prompt("  Clear saved input history (.spark/history)? [y/N]: ")? {
+                        if let Err(e) = history.clear() {
+                            ui_out(&format!("  [error] failed to clear history: {e}"));
+                        } else {
+                            ui_out("  [input history cleared]");
+                        }
+                    } else {
+                        ui_out("  [history clear cancelled]");
+                    }
+                }
+                ui::SparkCommand::Session(sub_arg) => {
+                    let sub_trimmed = sub_arg.trim();
+                    if let Some(target_id) = sub_trimmed.strip_prefix("load ") {
+                        let target_id = target_id.trim();
+                        match session_store::SessionStore::load_existing(
+                            session_dir.clone(),
+                            target_id,
+                            evr_cfg.auth_token.clone(),
+                        ) {
+                            Ok(loaded) => {
+                                evr_cfg.session_id = loaded.session_id().to_string();
+                                session_store = loaded;
+                                if let Ok(mut vp) = viewport.lock() {
+                                    vp.set_session_id(evr_cfg.session_id.clone());
+                                }
+                                ui_out(&format!(
+                                    "Explicitly loaded session '{}' ({} record(s)).",
+                                    session_store.session_id(),
+                                    session_store.all_records().len()
+                                ));
+                            }
+                            Err(e) => ui_out(&format!("  [session load error] {e}")),
+                        }
+                    } else if sub_trimmed.eq_ignore_ascii_case("new") {
+                        evr_cfg.trace_id = sandbox_cmd::generate_trace_id_hex32();
+                        evr_cfg.session_id =
+                            session_store::generate_session_id(&evr_cfg.trace_id);
+                        session_store = session_store::SessionStore::new(
+                            session_dir.clone(),
+                            evr_cfg.session_id.clone(),
+                            evr_cfg.auth_token.clone(),
+                        )?;
+                        let _ = agent.reset_conversation().await;
+                        if let Ok(mut vp) = viewport.lock() {
+                            vp.set_session_id(evr_cfg.session_id.clone());
+                        }
+                        ui_out(&format!(
+                            "Started new session: {}",
+                            session_store.session_id()
+                        ));
+                    } else {
+                        ui_out(&session_store.render_session_info(
+                            &evr_cfg.model,
+                            &evr_cfg.trace_id,
+                        ));
+                    }
+                }
+                ui::SparkCommand::Sessions => {
+                    match session_store::list_persisted_sessions(session_store.session_dir()) {
+                        Ok(list) if list.is_empty() => {
+                            ui_out(&format!(
+                                "  No persisted sessions found in {}",
+                                session_store.session_dir().display()
+                            ));
+                        }
+                        Ok(list) => {
+                            let mut buf = format!(
+                                "Saved sessions ({}):\n",
+                                session_store.session_dir().display()
+                            );
+                            for (name, bytes) in list.iter().take(20) {
+                                let mark = if name == session_store.session_id() {
+                                    "▸"
+                                } else {
+                                    " "
+                                };
+                                buf.push_str(&format!("  {mark} {name}.jsonl ({bytes} bytes)\n"));
+                            }
+                            buf.push_str("  (Restore explicitly with: /session load <session_id>)");
+                            ui_out(&buf);
+                        }
+                        Err(e) => ui_out(&format!("  [error] failed to list sessions: {e}")),
+                    }
+                }
+                ui::SparkCommand::Export(args) => {
+                    match session_store::parse_export_args(&args) {
+                        Ok(req) => match session_store::export_current_session(
+                            &session_store,
+                            &export_dir,
+                            &req,
+                            &evr_cfg.model,
+                            &evr_cfg.trace_id,
+                            false,
+                        ) {
+                            Ok(session_store::ExportOutcome::Written(p)) => {
+                                ui_event(&format!("exported -> {}", p.display()));
+                                ui_out(&format!("Exported session:\n{}", p.display()));
+                            }
+                            Ok(session_store::ExportOutcome::AlreadyExists(p)) => {
+                                ui_out(&format!("  Export already exists: {}", p.display()));
+                                if confirm_at_prompt("  Overwrite existing export? [y/N]: ")? {
+                                    match session_store::export_current_session(
+                                        &session_store,
+                                        &export_dir,
+                                        &req,
+                                        &evr_cfg.model,
+                                        &evr_cfg.trace_id,
+                                        true,
+                                    ) {
+                                        Ok(session_store::ExportOutcome::Written(p2)) => {
+                                            ui_event(&format!("exported -> {}", p2.display()));
+                                            ui_out(&format!(
+                                                "Exported session:\n{}",
+                                                p2.display()
+                                            ));
+                                        }
+                                        Ok(_) => {}
+                                        Err(e) => ui_out(&format!("  [export error] {e}")),
+                                    }
+                                } else {
+                                    ui_out("  [export cancelled]");
+                                }
+                            }
+                            Err(e) => ui_out(&format!("  [export error] {e}")),
+                        },
+                        Err(e) => ui_out(&format!("  [export error] {e}")),
+                    }
+                }
+                ui::SparkCommand::Search(args) => {
+                    match web_search::parse_search_operator_action(&args) {
+                        Ok(web_search::SearchOperatorAction::SaveLastToSession) => {
+                            if let Some(ref rep) = last_search_report {
+                                let rendered = web_search::render_search_report(rep);
+                                let _ = session_store.append(session_store::SessionRecord {
+                                    timestamp: session_store::now_iso_utc(),
+                                    session_id: evr_cfg.session_id.clone(),
+                                    job_id: None,
+                                    role: "tool".to_string(),
+                                    content: rendered,
+                                    model: evr_cfg.model.clone(),
+                                    trace_id: evr_cfg.trace_id.clone(),
+                                    finish_reason: Some("operator_search".to_string()),
+                                    prompt_tokens: None,
+                                    completion_tokens: None,
+                                    tools: vec![session_store::ToolRecordSummary {
+                                        tool: "web_search".to_string(),
+                                        target: rep.query.normalized_query.clone(),
+                                        policy: "operator".to_string(),
+                                        result: format!("{} result(s)", rep.results.len()),
+                                    }],
+                                });
+                                ui_out("  Saved last search results into active session transcript.");
+                            } else {
+                                ui_out("  No recent /search report to save. Run `/search <query>` first.");
+                            }
+                        }
+                        Ok(web_search::SearchOperatorAction::OpenRank(rank)) => {
+                            if let Some(ref rep) = last_search_report {
+                                if let Some(hit) = rep.results.iter().find(|r| r.rank == rank) {
+                                    match web_search_client.fetch_url_preview(&hit.url) {
+                                        Ok(preview) => ui_out(&preview),
+                                        Err(_) => ui_out("Search unavailable"),
+                                    }
+                                } else {
+                                    ui_out(&format!("  No result at rank {rank} in last search."));
+                                }
+                            } else {
+                                ui_out("  No recent /search report. Run `/search <query>` first.");
+                            }
+                        }
+                        Ok(web_search::SearchOperatorAction::Query(q)) => {
+                            if let Some(url) = &q.fetch_url {
+                                match web_search_client.fetch_url_preview(url) {
+                                    Ok(preview) => ui_out(&preview),
+                                    Err(_) => ui_out("Search unavailable"),
+                                }
+                            } else {
+                                match web_search_client.execute_structured(&q) {
+                                    Ok(report) => {
+                                        let rendered = format!(
+                                            "{}\n\n  (Kept separate from session transcript · `/search open <rank>` to fetch · `/search save` to record)",
+                                            web_search::render_search_report(&report)
+                                        );
+                                        ui_event(&format!(
+                                            "search '{}' -> {} result(s)",
+                                            report.query.normalized_query,
+                                            report.results.len()
+                                        ));
+                                        last_search_report = Some(report);
+                                        ui_out(&rendered);
+                                    }
+                                    Err(_) => {
+                                        ui_event("search backend unavailable");
+                                        ui_out("Search unavailable");
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => ui_out(&format!("  {e}")),
+                    }
+                }
+                ui::SparkCommand::Analyze(target) => {
+                    match self_analyze::run_readonly_analysis(&canon_ws, &target) {
+                        Ok(report) => {
+                            ui_event(&format!(
+                                "analyze scanned {} file(s), {} proposal(s)",
+                                report.files_scanned,
+                                report.proposals.len()
+                            ));
+                            ui_out(&self_analyze::render_analysis_report(&report));
+                        }
+                        Err(e) => ui_out(&format!("  [analyze error] {e}")),
+                    }
+                }
+                ui::SparkCommand::Tools(args) => {
+                    let parts: Vec<&str> = args.splitn(3, char::is_whitespace).collect();
+                    let sub = parts.first().copied().unwrap_or("").trim();
+                    match sub {
+                        "" | "list" => match tools_registry.list_manifests() {
+                            Ok(items) if items.is_empty() => {
+                                ui_out(&format!(
+                                    "Custom tools ({})\n  built-in: {}\n  custom: (no custom tools registered yet — Spark can create tools via create_tool)",
+                                    tools_dir.display(),
+                                    agent.tool_names().join(", ")
+                                ));
+                            }
+                            Ok(items) => {
+                                let mut buf = format!(
+                                    "Custom tools ({})\n  built-in: {}\n  custom:\n",
+                                    tools_dir.display(),
+                                    agent.tool_names().join(", ")
+                                );
+                                for (m, allowed) in items {
+                                    let status = if allowed { "ALLOWED" } else { "PENDING" };
+                                    buf.push_str(&format!(
+                                        "  - {} v{} [{}] ({}: {}) — {}\n",
+                                        m.name, m.version, status, m.runtime, m.entrypoint, m.description
+                                    ));
+                                }
+                                ui_out(buf.trim_end());
+                            }
+                            Err(e) => ui_out(&format!("  [tools error] {e}")),
+                        },
+                        "inspect" => {
+                            let name = parts.get(1).copied().unwrap_or("").trim();
+                            if name.is_empty() {
+                                ui_out("  Usage: /tools inspect <name>");
+                            } else {
+                                match tools_registry.load_manifest(name) {
+                                    Ok(m) => {
+                                        let allowed = tools_registry
+                                            .load_allowlist()
+                                            .allowed
+                                            .contains(&m.name);
+                                        ui_out(&format!(
+                                            "Tool manifest: {} [{}]\n{}",
+                                            m.name,
+                                            if allowed { "ALLOWED" } else { "NOT ALLOWLISTED" },
+                                            serde_json::to_string_pretty(&m).unwrap_or_default()
+                                        ));
+                                    }
+                                    Err(e) => ui_out(&format!("  [tools error] {e}")),
+                                }
+                            }
+                        }
+                        "allow" => {
+                            let name = parts.get(1).copied().unwrap_or("").trim();
+                            if name.is_empty() {
+                                ui_out("  Usage: /tools allow <name>");
+                            } else if let Ok(m) = tools_registry.load_manifest(name) {
+                                let q = format!(
+                                    "  Allowlist custom tool '{}' ({}: {})? [y/N]: ",
+                                    m.name, m.runtime, m.entrypoint
+                                );
+                                if confirm_at_prompt(&q)? {
+                                    match tools_registry.allow_tool(&m.name) {
+                                        Ok(()) => {
+                                            ui_out(&format!("  Allowlisted custom tool '{}'.", m.name))
+                                        }
+                                        Err(e) => ui_out(&format!("  [tools error] {e}")),
+                                    }
+                                } else {
+                                    ui_out("  [allowlist grant cancelled]");
+                                }
+                            } else {
+                                ui_out(&format!(
+                                    "  [tools error] valid manifest not found for '{name}'"
+                                ));
+                            }
+                        }
+                        "revoke" => {
+                            let name = parts.get(1).copied().unwrap_or("").trim();
+                            if name.is_empty() {
+                                ui_out("  Usage: /tools revoke <name>");
+                            } else {
+                                match tools_registry.revoke_tool(name) {
+                                    Ok(true) => ui_out(&format!("  Revoked '{name}' from allowlist.")),
+                                    Ok(false) => {
+                                        ui_out(&format!("  '{name}' was not on the allowlist."))
+                                    }
+                                    Err(e) => ui_out(&format!("  [tools error] {e}")),
+                                }
+                            }
+                        }
+                        "run" => {
+                            let name = parts.get(1).copied().unwrap_or("").trim();
+                            let tool_args = parts.get(2).copied().unwrap_or("").trim();
+                            if name.is_empty() {
+                                ui_out("  Usage: /tools run <name> [args]");
+                            } else {
+                                let q = format!(
+                                    "  Execute allowlisted custom tool '{}' (args: '{}')? [y/N]: ",
+                                    name, tool_args
+                                );
+                                if confirm_at_prompt(&q)? {
+                                    match tools_registry
+                                        .run_tool(name, tool_args, &canon_ws, true)
+                                        .await
+                                    {
+                                        Ok(out) => {
+                                            let mut buf = format!(
+                                                "Tool run: {} | success={} | exit={:?} | {}ms | truncated={}",
+                                                out.tool_name,
+                                                out.success,
+                                                out.exit_code,
+                                                out.duration_ms,
+                                                out.truncated
+                                            );
+                                            if let Some(reason) = out.failure_reason {
+                                                buf.push_str(&format!("\n  failure: {reason}"));
+                                            }
+                                            if !out.stdout.trim().is_empty() {
+                                                buf.push_str(&format!("\n{}", out.stdout.trim_end()));
+                                            }
+                                            if !out.stderr.trim().is_empty() {
+                                                buf.push_str(&format!("\n{}", out.stderr.trim_end()));
+                                            }
+                                            ui_out(&buf);
+                                        }
+                                        Err(e) => ui_out(&format!("  [tools error] {e}")),
+                                    }
+                                } else {
+                                    ui_out("  [custom tool execution cancelled]");
+                                }
+                            }
+                        }
+                        _ => {
+                            ui_out("  Usage: /tools [list | inspect <name> | allow <name> | revoke <name> | run <name> [args]]");
+                        }
                     }
                 }
                 ui::SparkCommand::Cancel => match controller.request_cancel() {
-                    Ok(job_id) => println!("  Cancelling {job_id}..."),
-                    Err(msg) => println!("  {msg}"),
+                    Ok(job_id) => ui_out(&format!("  Cancelling {job_id}...")),
+                    Err(msg) => ui_out(&format!("  {msg}")),
                 },
                 ui::SparkCommand::Status => {
-                    println!(
+                    ui_out(&format!(
                         "  {}",
                         evr_engine::EvrUniversalEngine::fetch_footer_summary(&evr_cfg)
-                    );
+                    ));
                 }
                 ui::SparkCommand::Health => {
                     match evr_engine::EvrUniversalEngine::check_readiness(&evr_cfg) {
                         ui::ReadinessOutcome::Ready { model_count, .. } => {
-                            println!("Health\n  status: connected\n  endpoint: {}\n  models: {model_count}", evr_cfg.base_url);
+                            ui_out(&format!(
+                                "Health\n  status: connected\n  endpoint: {}\n  models: {model_count}",
+                                evr_cfg.base_url
+                            ));
                         }
                         ui::ReadinessOutcome::AuthError { endpoint } => {
-                            eprintln!("{}", ui::render_evr_auth_error(&endpoint));
+                            ui_out(&ui::render_evr_auth_error(&endpoint));
                         }
                         ui::ReadinessOutcome::Unavailable { endpoint } => {
-                            eprintln!("{}", ui::render_evr_unavailable(&endpoint));
+                            ui_out(&ui::render_evr_unavailable(&endpoint));
                         }
                     }
                 }
                 ui::SparkCommand::Usage => {
-                    println!(
-                        "{}",
-                        evr_engine::EvrUniversalEngine::fetch_usage_summary(&evr_cfg)
-                    );
+                    ui_out(&evr_engine::EvrUniversalEngine::fetch_usage_summary(&evr_cfg));
                 }
                 ui::SparkCommand::Config => {
-                    println!(
-                        "Config\n  endpoint: {}\n  model: {}\n  workspace: {}\n  os_sandbox: {}\n  debug_mode: {}",
+                    ui_out(&format!(
+                        "Config\n  endpoint: {}\n  model: {}\n  workspace: {}\n  export_dir: {}\n  tools_dir: {}\n  session_dir: {}\n  history_file: {}\n  os_sandbox: {}\n  debug_mode: {}",
                         evr_cfg.base_url,
                         evr_cfg.model,
                         canon_ws.display(),
+                        export_dir.display(),
+                        tools_dir.display(),
+                        session_dir.display(),
+                        history_path.display(),
                         use_os_sandbox,
                         debug_mode
-                    );
+                    ));
                 }
                 ui::SparkCommand::Rules => {
-                    println!(
-                        "  \x1b[38;5;220m[RuleCore]\x1b[0m {}",
-                        agent.rule_core.summary()
-                    );
+                    ui_out(&format!("  [RuleCore] {}", agent.rule_core.summary()));
                 }
                 ui::SparkCommand::Context => {
-                    println!(
-                        "  \x1b[38;5;220m[context]\x1b[0m {}",
-                        agent.context_summary()
-                    );
+                    ui_out(&format!("  [context] {}", agent.context_summary()));
                 }
                 ui::SparkCommand::Probe => {
-                    println!(
-                        "  \x1b[38;5;220m[server]\x1b[0m {}",
+                    ui_out(&format!(
+                        "  [server] {}",
                         evr_engine::EvrUniversalEngine::probe_server(&evr_cfg)
-                    );
+                    ));
                 }
                 ui::SparkCommand::Observe => {
-                    println!(
+                    ui_out(&format!(
                         "  local observations: {}",
                         if std::env::var("SPARK_OBSERVE").as_deref() == Ok("1") {
                             "ON (.spark/observations.jsonl, capped at 256 KB)"
                         } else {
                             "OFF (set SPARK_OBSERVE=1 for this run)"
                         }
-                    );
+                    ));
                 }
                 ui::SparkCommand::Trace => {
-                    println!("  trace_id: {}", evr_cfg.trace_id);
-                    println!(
-                        "  replay:   {}/v1/telemetry/traces/{}",
+                    ui_out(&format!(
+                        "  trace_id: {}\n  replay:   {}/v1/telemetry/traces/{}",
+                        evr_cfg.trace_id,
                         evr_cfg.base_url.trim_end_matches('/'),
                         evr_cfg.trace_id
-                    );
+                    ));
                 }
                 ui::SparkCommand::Models => {
                     match evr_engine::EvrUniversalEngine::list_model_entries(&evr_cfg) {
                         Ok(models) => {
+                            let mut buf = String::new();
                             for m in models {
                                 let mark = if m.id == evr_cfg.model { "▸" } else { " " };
                                 let tag = if m.owned_by.is_empty() {
@@ -1906,10 +2564,11 @@ async fn main() -> Result<()> {
                                 } else {
                                     format!(" [{}]", m.owned_by)
                                 };
-                                println!("  \x1b[38;5;214m{mark}\x1b[0m {}{tag}", m.id);
+                                buf.push_str(&format!("  {mark} {}{tag}\n", m.id));
                             }
+                            ui_out(buf.trim_end());
                         }
-                        Err(_) => eprintln!("{}", ui::render_evr_unavailable(&evr_cfg.base_url)),
+                        Err(_) => ui_out(&ui::render_evr_unavailable(&evr_cfg.base_url)),
                     }
                 }
                 ui::SparkCommand::Model(target) => {
@@ -1929,21 +2588,29 @@ async fn main() -> Result<()> {
                                     )
                                 },
                             );
-                            println!("{}", ui::render_model_switch_decision(&decision));
+                            ui_out(&ui::render_model_switch_decision(&decision));
                             match switch_res {
-                                Ok(Some((new_agent, new_worker))) => {
+                                Ok(Some((mut new_agent, new_worker))) => {
+                                    new_agent.set_viewport(Some(viewport.clone()));
                                     agent = new_agent;
                                     _worker = new_worker;
+                                    if let Ok(mut vp) = viewport.lock() {
+                                        let mut snap = vp.snapshot().clone();
+                                        snap.model = evr_cfg.model.clone();
+                                        vp.update_snapshot(snap);
+                                    }
                                 }
                                 Ok(None) => {}
-                                Err(e) => eprintln!("  Model switch failed: {e}"),
+                                Err(e) => ui_out(&format!("  Model switch failed: {e}")),
                             }
                         }
-                        Err(_) => eprintln!("{}", ui::render_evr_unavailable(&evr_cfg.base_url)),
+                        Err(_) => ui_out(&ui::render_evr_unavailable(&evr_cfg.base_url)),
                     }
                 }
                 ui::SparkCommand::Unknown(bad) => {
-                    println!("  Unknown command '{bad}'. Type /help for available commands.");
+                    ui_out(&format!(
+                        "  Unknown command '{bad}'. Type /help for available commands."
+                    ));
                 }
             }
             continue;
@@ -1952,13 +2619,34 @@ async fn main() -> Result<()> {
         let (job_id, cancel) = match controller.try_begin_job() {
             Ok(pair) => pair,
             Err(msg) => {
-                eprintln!("  {msg}");
+                ui_out(&format!("  {msg}"));
                 continue;
             }
         };
         if let Ok(mut guard) = shared_state.lock() {
             *guard = controller.state().label();
         }
+        if let Ok(mut vp) = viewport.lock() {
+            let mut snap = vp.snapshot().clone();
+            snap.state_label = controller.state().label();
+            vp.set_transient_event(format!("running {job_id} — press Ctrl-C to cancel"));
+            vp.update_snapshot(snap);
+            vp.redraw_all();
+        }
+
+        let _ = session_store.append(session_store::SessionRecord {
+            timestamp: session_store::now_iso_utc(),
+            session_id: evr_cfg.session_id.clone(),
+            job_id: Some(job_id.clone()),
+            role: "user".to_string(),
+            content: trimmed.to_string(),
+            model: evr_cfg.model.clone(),
+            trace_id: evr_cfg.trace_id.clone(),
+            finish_reason: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            tools: Vec::new(),
+        });
 
         task_counter += 1;
         evr_cfg.task_id = format!("{}_t{}", evr_cfg.session_id, task_counter);
@@ -1981,7 +2669,12 @@ async fn main() -> Result<()> {
                 if let Ok(mut guard) = shared_state.lock() {
                     *guard = controller.state().label();
                 }
-                eprintln!("  [error] {e}");
+                if let Ok(mut vp) = viewport.lock() {
+                    let mut snap = vp.snapshot().clone();
+                    snap.state_label = "IDLE".to_string();
+                    vp.update_snapshot(snap);
+                }
+                ui_out(&format!("  [error] {e}"));
                 continue;
             }
         };
@@ -1994,22 +2687,36 @@ async fn main() -> Result<()> {
         )
         .await;
         while let Ok(AgentOutcome::NeedsClarification(q)) = outcome {
-            println!("\n\x1b[38;5;220m[spark asks]:\x1b[0m {q}");
-            print!("\x1b[38;5;214manswer»\x1b[0m ");
-            io::stdout().flush()?;
-            let mut ans = String::new();
-            if io::stdin().read_line(&mut ans)? == 0 {
-                outcome = Ok(AgentOutcome::Cancelled);
-                break;
+            ui_out(&format!("\n[spark asks]: {q}"));
+            let vp_ans_row = viewport.clone();
+            let ans_res = line_editor::read_line_with_viewport(
+                "  answer» ",
+                10,
+                move || vp_ans_row.lock().ok().and_then(|g| g.input_row()),
+                &history,
+                |_| {},
+            )?;
+            match ans_res {
+                line_editor::ReadOutcome::Line(ans) => {
+                    outcome = run_with_interrupt(
+                        session.resume(ans.trim(), 10),
+                        wait_for_ctrl_c(),
+                        &mut controller,
+                        &shared_state,
+                    )
+                    .await;
+                }
+                line_editor::ReadOutcome::Interrupted | line_editor::ReadOutcome::Eof => {
+                    outcome = Ok(AgentOutcome::Cancelled);
+                    break;
+                }
             }
-            outcome = run_with_interrupt(
-                session.resume(ans.trim(), 10),
-                wait_for_ctrl_c(),
-                &mut controller,
-                &shared_state,
-            )
-            .await;
         }
+
+        let prompt_tokens = session.last_prompt_tokens();
+        let completion_tokens = session.last_completion_tokens();
+        let finish_reason = session.last_finish_reason().map(str::to_string);
+        let recorded_tools = session.recorded_tools().to_vec();
 
         match outcome {
             Ok(AgentOutcome::Success(ans)) => {
@@ -2029,15 +2736,43 @@ async fn main() -> Result<()> {
                     session.verifier_name(),
                 );
                 controller.mark_done(&job_id);
-                print_spark_response(&ans, &evr_cfg.trace_id, debug_mode);
+                let _ = session_store.append(session_store::SessionRecord {
+                    timestamp: session_store::now_iso_utc(),
+                    session_id: evr_cfg.session_id.clone(),
+                    job_id: Some(job_id.clone()),
+                    role: "assistant".to_string(),
+                    content: ui::render_final_answer(&ans, &evr_cfg.trace_id, false),
+                    model: evr_cfg.model.clone(),
+                    trace_id: evr_cfg.trace_id.clone(),
+                    finish_reason,
+                    prompt_tokens,
+                    completion_tokens,
+                    tools: recorded_tools,
+                });
+                ui_event(&format!("{job_id} completed"));
+                ui_out(&format_spark_response(&ans, &evr_cfg.trace_id, debug_mode));
             }
             Ok(AgentOutcome::Cancelled) => {
                 controller.mark_failed(&job_id, "cancelled");
-                println!("\n[Cancelled · {job_id}]");
+                let _ = session_store.append(session_store::SessionRecord {
+                    timestamp: session_store::now_iso_utc(),
+                    session_id: evr_cfg.session_id.clone(),
+                    job_id: Some(job_id.clone()),
+                    role: "assistant".to_string(),
+                    content: "[Cancelled]".to_string(),
+                    model: evr_cfg.model.clone(),
+                    trace_id: evr_cfg.trace_id.clone(),
+                    finish_reason: Some("cancelled".to_string()),
+                    prompt_tokens,
+                    completion_tokens,
+                    tools: recorded_tools,
+                });
+                ui_event(&format!("{job_id} cancelled by operator"));
+                ui_out(&format!("\n[Cancelled · {job_id}]"));
             }
             Ok(AgentOutcome::NeedsClarification(q)) => {
                 controller.mark_done(&job_id);
-                println!("\n[Clarification]: {q}");
+                ui_out(&format!("\n[Clarification]: {q}"));
             }
             Err(e) => {
                 evr_engine::EvrUniversalEngine::publish_outcome(
@@ -2047,7 +2782,8 @@ async fn main() -> Result<()> {
                     session.verifier_name(),
                 );
                 controller.mark_failed(&job_id, e.to_string());
-                eprintln!("\n[Failed · {job_id}] {e}");
+                ui_event(&format!("{job_id} failed"));
+                ui_out(&format!("\n[Failed · {job_id}] {e}"));
             }
         }
         drop(session);
@@ -2055,16 +2791,14 @@ async fn main() -> Result<()> {
         if let Ok(mut guard) = shared_state.lock() {
             *guard = controller.state().label();
         }
-        println!(
-            "\x1b[38;5;244m[{}]\x1b[0m",
-            evr_engine::EvrUniversalEngine::fetch_footer_summary(&evr_cfg)
-        );
+        if let Ok(mut vp) = viewport.lock() {
+            let mut snap = vp.snapshot().clone();
+            snap.state_label = "IDLE".to_string();
+            vp.update_snapshot(snap);
+        }
     }
     rail_stop.store(true, Ordering::Relaxed);
-    if is_tty {
-        print!("\x1b[r\x1b[0m");
-        let _ = io::stdout().flush();
-    }
+    line_editor::restore_terminal_state();
     Ok(())
 }
 

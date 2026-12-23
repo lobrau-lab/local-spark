@@ -1,2 +1,18 @@
+# Rust build outputs
 target/
+
+# macOS metadata
 .DS_Store
+
+# Local Spark runtime state (keep env.example tracked)
+.spark/*
+!.spark/env.example
+
+# Local sessions, caches, secrets, weights, corpora, and scratch files
+sessions/
+caches/
+.env
+.env.*
+weights/
+corpora/
+scratch/

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -48,6 +48,31 @@ pub fn resolve_evr_home() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".evr"))
 }
 
+/// Resolves the startup model deterministically:
+/// 1. Explicit `EVR_MODEL` always wins (never silently overridden).
+/// 2. When `EVR_NATIVE_MLX=1`, defaults to `mlx/evr-qwen`.
+/// 3. Otherwise preserves the existing `EVR-LUNI` default.
+pub fn resolve_default_model(evr_model: Option<&str>, evr_native_mlx: Option<&str>) -> String {
+    if let Some(m) = evr_model.map(str::trim).filter(|s| !s.is_empty()) {
+        return m.to_string();
+    }
+    if evr_native_mlx.map(str::trim) == Some("1") {
+        return "mlx/evr-qwen".to_string();
+    }
+    "EVR-LUNI".to_string()
+}
+
+/// Resolves the startup EVR endpoint (`EVR_BASE_URL`, then `EVR_URL`, then local default).
+pub fn resolve_default_base_url(evr_base_url: Option<&str>, evr_url: Option<&str>) -> String {
+    if let Some(u) = evr_base_url.map(str::trim).filter(|s| !s.is_empty()) {
+        return u.to_string();
+    }
+    if let Some(u) = evr_url.map(str::trim).filter(|s| !s.is_empty()) {
+        return u.to_string();
+    }
+    "http://127.0.0.1:8080".to_string()
+}
+
 fn load_default_auth_token() -> Option<String> {
     if let Ok(tok) = std::env::var("EVR_AUTH_TOKEN").or_else(|_| std::env::var("EVR_API_KEY")) {
         let trimmed = tok.trim().to_string();
@@ -55,7 +80,12 @@ fn load_default_auth_token() -> Option<String> {
             return Some(trimmed);
         }
     }
-    let path = resolve_evr_home()?.join("auth_token");
+    let path = std::env::var("EVR_AUTH_TOKEN_FILE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| resolve_evr_home().map(|h| h.join("auth_token")))?;
     let meta = std::fs::metadata(&path).ok()?;
     let mode = meta.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
@@ -82,10 +112,13 @@ impl Default for EvrUniversalConfig {
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0);
+        let base_url_env = std::env::var("EVR_BASE_URL").ok();
+        let url_env = std::env::var("EVR_URL").ok();
+        let model_env = std::env::var("EVR_MODEL").ok();
+        let native_mlx_env = std::env::var("EVR_NATIVE_MLX").ok();
         Self {
-            base_url: std::env::var("EVR_BASE_URL")
-                .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string()),
-            model: std::env::var("EVR_MODEL").unwrap_or_else(|_| "EVR-LUNI".to_string()),
+            base_url: resolve_default_base_url(base_url_env.as_deref(), url_env.as_deref()),
+            model: resolve_default_model(model_env.as_deref(), native_mlx_env.as_deref()),
             auth_token: load_default_auth_token(),
             agent_name: "local-spark".to_string(),
             owner_scope: "local:tk:ops".to_string(),
@@ -511,27 +544,46 @@ impl EvrUniversalEngine {
         crate::ui::StatusBarSnapshot::from_numops(&model, &cfg.trace_id, &state, val, connected)
     }
 
-    /// Spawns a background auto-connecting SSE telemetry rail pinned to row 1 for spark REPL.
+    /// Spawns a background auto-connecting SSE telemetry rail updating the fixed `TerminalViewport` header & footer.
     pub fn spawn_forge_telemetry_rail(
         cfg: EvrUniversalConfig,
         stop: Arc<AtomicBool>,
-        dock_enabled: Arc<AtomicBool>,
+        dock_mode: Arc<AtomicU8>,
         state_label: Arc<std::sync::Mutex<String>>,
         active_model: Arc<std::sync::Mutex<String>>,
+        viewport: Option<Arc<std::sync::Mutex<crate::ui::TerminalViewport>>>,
     ) -> std::thread::JoinHandle<()> {
         use std::io::{BufRead, BufReader, Write as _};
         std::thread::Builder::new()
             .name("spark-forge-telemetry".into())
             .spawn(move || {
                 let is_tty = unsafe { libc::isatty(libc::STDOUT_FILENO) == 1 };
+                let no_color = crate::ui::no_color_enabled();
                 let render = |snap: &crate::ui::StatusBarSnapshot| {
-                    if !is_tty || !dock_enabled.load(Ordering::Relaxed) {
+                    if let Some(ref vp) = viewport {
+                        if let Ok(mut guard) = vp.lock() {
+                            guard.update_snapshot(snap.clone());
+                        }
                         return;
                     }
-                    let line = crate::ui::render_status_bar(snap);
-                    let bg = snap.tone().ansi_bg();
+                    if !is_tty {
+                        return;
+                    }
+                    let mode = crate::ui::DockMode::from_u8(dock_mode.load(Ordering::Relaxed));
+                    if mode == crate::ui::DockMode::Hidden {
+                        return;
+                    }
+                    let (cols, rows) = crate::ui::terminal_size();
+                    let compact = mode == crate::ui::DockMode::Compact;
+                    let line = crate::ui::render_status_bar_for_width(snap, cols, compact);
                     let mut out = std::io::stdout().lock();
-                    let _ = write!(out, "\x1b7\x1b[1;1H{bg}\x1b[1m {line} \x1b[0m\x1b[K\x1b8");
+                    let _ = write!(out, "\x1b7\x1b[2;{rows}r\x1b[1;1H");
+                    if no_color {
+                        let _ = write!(out, " {line} \x1b[K\x1b8");
+                    } else {
+                        let bg = snap.tone().ansi_bg();
+                        let _ = write!(out, "{bg}\x1b[1m {line} \x1b[0m\x1b[K\x1b8");
+                    }
                     let _ = out.flush();
                 };
 
@@ -788,7 +840,8 @@ impl InferenceEngine for EvrUniversalEngine {
         if content_type.contains("text/event-stream") {
             use std::io::{BufRead, BufReader, Write as _};
             let stream_live = unsafe { libc::isatty(libc::STDERR_FILENO) == 1 }
-                && std::env::var("SPARK_STREAM_LIVE").as_deref() != Ok("0");
+                && (std::env::var("SPARK_STREAM_LIVE").as_deref() == Ok("1")
+                    || std::env::var("SPARK_DEBUG").as_deref() == Ok("1"));
             let mut printed_live = false;
             let reader = BufReader::new(resp.into_reader());
             for line_res in reader.lines() {

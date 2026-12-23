@@ -136,6 +136,14 @@ pub enum SparkCommand {
     Dock,
     Debug,
     Quit,
+    History,
+    HistoryClear,
+    Session(String),
+    Sessions,
+    Export(String),
+    Search(String),
+    Analyze(String),
+    Tools(String),
     // Preserved existing Spark commands
     Rules,
     Context,
@@ -176,6 +184,19 @@ pub fn parse_operator_command(input: &str) -> Option<SparkCommand> {
         "/dock" => Some(SparkCommand::Dock),
         "/debug" => Some(SparkCommand::Debug),
         "/quit" | "/exit" => Some(SparkCommand::Quit),
+        "/history" => {
+            if rest.eq_ignore_ascii_case("clear") {
+                Some(SparkCommand::HistoryClear)
+            } else {
+                Some(SparkCommand::History)
+            }
+        }
+        "/session" => Some(SparkCommand::Session(rest)),
+        "/sessions" => Some(SparkCommand::Sessions),
+        "/export" => Some(SparkCommand::Export(rest)),
+        "/search" => Some(SparkCommand::Search(rest)),
+        "/analyze" | "/self-improve" => Some(SparkCommand::Analyze(rest)),
+        "/tools" => Some(SparkCommand::Tools(rest)),
         "/rules" => Some(SparkCommand::Rules),
         "/context" => Some(SparkCommand::Context),
         "/probe" => Some(SparkCommand::Probe),
@@ -268,6 +289,32 @@ pub fn render_startup_connected(
         } else {
             "disabled"
         }
+    )
+}
+
+#[derive(Debug, Clone)]
+pub struct StartupSummary<'a> {
+    pub endpoint: &'a str,
+    pub model: &'a str,
+    pub native_mode_label: &'a str,
+    pub tools: &'a [&'a str],
+    pub export_dir: &'a str,
+    pub session_dir: &'a str,
+    pub history_file: &'a str,
+    pub readiness_label: &'a str,
+}
+
+pub fn render_startup_summary(s: &StartupSummary<'_>) -> String {
+    format!(
+        "Startup\n  endpoint: {}\n  model: {}\n  runtime mode: {}\n  tools: {}\n  export dir: {}\n  session dir: {}\n  history file: {}\n  readiness: {}",
+        s.endpoint,
+        s.model,
+        s.native_mode_label,
+        s.tools.join(", "),
+        s.export_dir,
+        s.session_dir,
+        s.history_file,
+        s.readiness_label
     )
 }
 
@@ -484,6 +531,53 @@ pub fn summarize_tool_result(tool_name: &str, ok: bool, output: &str) -> String 
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockMode {
+    Fixed = 0,
+    Compact = 1,
+    Hidden = 2,
+}
+
+impl DockMode {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => DockMode::Fixed,
+            1 => DockMode::Compact,
+            _ => DockMode::Hidden,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            DockMode::Fixed => DockMode::Compact,
+            DockMode::Compact => DockMode::Hidden,
+            DockMode::Hidden => DockMode::Fixed,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DockMode::Fixed => "FIXED",
+            DockMode::Compact => "COMPACT",
+            DockMode::Hidden => "HIDDEN",
+        }
+    }
+}
+
+pub fn no_color_enabled() -> bool {
+    std::env::var_os("NO_COLOR").is_some()
+}
+
+pub fn terminal_size() -> (usize, usize) {
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
+    if rc == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
+        (ws.ws_col as usize, ws.ws_row as usize)
+    } else {
+        (80, 24)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BarTone {
     Healthy,    // Green
     Degraded,   // Amber
@@ -604,10 +698,443 @@ pub fn render_status_bar(snap: &StatusBarSnapshot) -> String {
     } else {
         &snap.state_label
     };
+    let conn = if snap.connected { "LIVE" } else { "OFFLINE" };
     format!(
-        "SPARK // FORGE │ {state} │ {} │ {tps} │ {ttft} │ {itl} │ {ram} │ {watts} │ trace {short_trace}",
+        "SPARK // FORGE │ {conn} │ {state} │ {} │ {tps} │ {ttft} │ {itl} │ {ram} │ {watts} │ trace {short_trace}",
         snap.model
     )
+}
+
+/// Renders the status bar fit strictly within `max_cols` so narrow terminals never wrap onto row 2.
+pub fn render_status_bar_for_width(snap: &StatusBarSnapshot, max_cols: usize, compact: bool) -> String {
+    let conn = if snap.connected { "LIVE" } else { "OFFLINE" };
+    let state = if snap.state_label.is_empty() {
+        "IDLE"
+    } else {
+        &snap.state_label
+    };
+    let raw = if compact {
+        let tps = snap
+            .tok_per_sec
+            .map(|v| format!("{v:.1}t/s"))
+            .unwrap_or_else(|| "—".to_string());
+        format!("SPARK │ {conn} │ {state} │ {} │ {tps}", snap.model)
+    } else {
+        render_status_bar(snap)
+    };
+    let budget = max_cols.saturating_sub(2).max(12);
+    if raw.chars().count() <= budget {
+        raw
+    } else {
+        let mut clipped: String = raw.chars().take(budget.saturating_sub(1)).collect();
+        clipped.push('…');
+        clipped
+    }
+}
+
+// ============================================================================
+// 8. Fixed 3-Zone Terminal Viewport (Header + Scrollable Transcript + Footer)
+// ============================================================================
+
+const MAX_VIEWPORT_LINES: usize = 8000;
+
+#[derive(Debug)]
+pub struct TerminalViewport {
+    is_tty: bool,
+    no_color: bool,
+    dock_mode: DockMode,
+    raw_blocks: Vec<String>,
+    wrapped_lines: Vec<String>,
+    wrapped_cols: usize,
+    scroll_offset: usize,
+    transient_event: String,
+    session_id: String,
+    last_snapshot: StatusBarSnapshot,
+}
+
+impl TerminalViewport {
+    pub fn new(
+        is_tty: bool,
+        dock_mode: DockMode,
+        session_id: String,
+        initial_snapshot: StatusBarSnapshot,
+    ) -> Self {
+        let (cols, _) = terminal_size();
+        Self {
+            is_tty,
+            no_color: no_color_enabled(),
+            dock_mode,
+            raw_blocks: Vec::new(),
+            wrapped_lines: Vec::new(),
+            wrapped_cols: cols.max(20),
+            scroll_offset: 0,
+            transient_event: "ready · Type /help for commands, PgUp/PgDn to scroll transcript"
+                .to_string(),
+            session_id,
+            last_snapshot: initial_snapshot,
+        }
+    }
+
+    pub fn is_tty(&self) -> bool {
+        self.is_tty
+    }
+
+    pub fn dock_mode(&self) -> DockMode {
+        self.dock_mode
+    }
+
+    pub fn set_dock_mode(&mut self, mode: DockMode) {
+        self.dock_mode = mode;
+        self.redraw_all();
+    }
+
+    pub fn set_session_id(&mut self, session_id: String) {
+        self.session_id = session_id;
+        self.redraw_bars_only();
+    }
+
+    pub fn set_transient_event(&mut self, event: impl Into<String>) {
+        self.transient_event = event.into();
+        self.redraw_bars_only();
+    }
+
+    pub fn scroll_offset(&self) -> usize {
+        self.scroll_offset
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.wrapped_lines.len()
+    }
+
+    pub fn clear_visible_transcript(&mut self) {
+        self.raw_blocks.clear();
+        self.wrapped_lines.clear();
+        self.scroll_offset = 0;
+        self.transient_event = "transcript cleared (persisted session JSONL retained)".to_string();
+        self.redraw_all();
+    }
+
+    /// Computes `(mid_top, mid_bot, event_row, input_row, footer_row)` in 1-based ANSI coordinates.
+    pub fn row_geometry(&self, rows: usize) -> Option<(usize, usize, Option<usize>, usize, Option<usize>)> {
+        if !self.is_tty || rows < 8 {
+            return None;
+        }
+        match self.dock_mode {
+            DockMode::Fixed => {
+                let mid_top = 2;
+                let mid_bot = rows.saturating_sub(3).max(2);
+                let event_row = Some(rows - 2);
+                let input_row = rows - 1;
+                let footer_row = Some(rows);
+                Some((mid_top, mid_bot, event_row, input_row, footer_row))
+            }
+            DockMode::Compact => {
+                let mid_top = 2;
+                let mid_bot = rows.saturating_sub(2).max(2);
+                let input_row = rows - 1;
+                let footer_row = Some(rows);
+                Some((mid_top, mid_bot, None, input_row, footer_row))
+            }
+            DockMode::Hidden => {
+                let mid_top = 1;
+                let mid_bot = rows.saturating_sub(1).max(1);
+                let input_row = rows;
+                Some((mid_top, mid_bot, None, input_row, None))
+            }
+        }
+    }
+
+    pub fn input_row(&self) -> Option<usize> {
+        let (_, rows) = terminal_size();
+        self.row_geometry(rows).map(|(_, _, _, input_row, _)| input_row)
+    }
+
+    pub fn push_block(&mut self, text: &str) {
+        let clean = if self.no_color {
+            strip_ansi_codes(text)
+        } else {
+            text.to_string()
+        };
+        if !self.is_tty {
+            println!("{clean}");
+            return;
+        }
+        let (cols, rows) = terminal_size();
+        if self.row_geometry(rows).is_none() {
+            println!("{clean}");
+            return;
+        }
+        if cols.max(20) != self.wrapped_cols {
+            self.rewrap_for_width(cols.max(20));
+        }
+        for line in clean.split('\n') {
+            let line_clean = line.trim_end_matches('\r');
+            self.raw_blocks.push(line_clean.to_string());
+            wrap_ansi_line(line_clean, self.wrapped_cols.saturating_sub(1).max(16), &mut self.wrapped_lines);
+        }
+        if self.raw_blocks.len() > MAX_VIEWPORT_LINES {
+            let excess = self.raw_blocks.len() - MAX_VIEWPORT_LINES;
+            self.raw_blocks.drain(0..excess);
+        }
+        if self.wrapped_lines.len() > MAX_VIEWPORT_LINES {
+            let excess = self.wrapped_lines.len() - MAX_VIEWPORT_LINES;
+            self.wrapped_lines.drain(0..excess);
+        }
+        self.scroll_offset = 0;
+        self.redraw_all();
+    }
+
+    pub fn scroll_up(&mut self, delta: usize) {
+        let (_, rows) = terminal_size();
+        let vis_height = self
+            .row_geometry(rows)
+            .map(|(t, b, _, _, _)| b.saturating_sub(t) + 1)
+            .unwrap_or(10);
+        let max_scroll = self.wrapped_lines.len().saturating_sub(vis_height);
+        self.scroll_offset = (self.scroll_offset + delta).min(max_scroll);
+        self.redraw_all();
+    }
+
+    pub fn scroll_down(&mut self, delta: usize) {
+        self.scroll_offset = self.scroll_offset.saturating_sub(delta);
+        self.redraw_all();
+    }
+
+    pub fn handle_resize(&mut self) {
+        let (cols, _) = terminal_size();
+        self.rewrap_for_width(cols.max(20));
+        self.redraw_all();
+    }
+
+    pub fn update_snapshot(&mut self, snap: StatusBarSnapshot) {
+        self.last_snapshot = snap;
+        self.redraw_bars_only();
+    }
+
+    pub fn snapshot(&self) -> &StatusBarSnapshot {
+        &self.last_snapshot
+    }
+
+    fn rewrap_for_width(&mut self, width: usize) {
+        self.wrapped_cols = width;
+        self.wrapped_lines.clear();
+        let wrap_at = width.saturating_sub(1).max(16);
+        for raw in &self.raw_blocks {
+            wrap_ansi_line(raw, wrap_at, &mut self.wrapped_lines);
+        }
+        if self.wrapped_lines.len() > MAX_VIEWPORT_LINES {
+            let excess = self.wrapped_lines.len() - MAX_VIEWPORT_LINES;
+            self.wrapped_lines.drain(0..excess);
+        }
+    }
+
+    pub fn render_footer_text(&self, max_cols: usize, compact: bool) -> String {
+        let state = if self.last_snapshot.state_label.is_empty() {
+            "IDLE"
+        } else {
+            &self.last_snapshot.state_label
+        };
+        let busy = state.starts_with("LOCKED") || state.starts_with("INTERRUPTING");
+        let raw = if busy {
+            format!(
+                "STATE: {state} │ Active job running │ Press Ctrl-C to cancel generation"
+            )
+        } else if compact {
+            format!("STATE: {state} │ Ctrl-C cancel · PgUp/PgDn scroll · /dock")
+        } else if self.scroll_offset > 0 {
+            format!(
+                "STATE: {state} │ ↑ scrolled +{} lines (PgDn return) │ {} │ /export · /dock",
+                self.scroll_offset, self.session_id
+            )
+        } else {
+            format!(
+                "STATE: {state} │ {} │ Ctrl-C cancel · Up/Down history · PgUp/PgDn scroll · /dock",
+                self.session_id
+            )
+        };
+        clip_plain_to_width(&raw, max_cols.saturating_sub(2).max(12))
+    }
+
+    pub fn redraw_bars_only(&self) {
+        use std::io::Write as _;
+        if !self.is_tty {
+            return;
+        }
+        let (cols, rows) = terminal_size();
+        let Some((mid_top, mid_bot, event_row, _input_row, footer_row)) = self.row_geometry(rows) else {
+            return;
+        };
+        let mut out = std::io::stdout().lock();
+        let _ = write!(out, "\x1b7");
+        self.paint_bars_locked(&mut out, cols, mid_top, mid_bot, event_row, footer_row);
+        let _ = write!(out, "\x1b8");
+        let _ = out.flush();
+    }
+
+    pub fn redraw_all(&self) {
+        use std::io::Write as _;
+        if !self.is_tty {
+            return;
+        }
+        let (cols, rows) = terminal_size();
+        let Some((mid_top, mid_bot, event_row, input_row, footer_row)) = self.row_geometry(rows) else {
+            return;
+        };
+        let vis_height = mid_bot.saturating_sub(mid_top) + 1;
+        let total = self.wrapped_lines.len();
+        let end_idx = total.saturating_sub(self.scroll_offset);
+        let start_idx = end_idx.saturating_sub(vis_height);
+        let slice = &self.wrapped_lines[start_idx..end_idx];
+
+        let mut out = std::io::stdout().lock();
+        let _ = write!(out, "\x1b7\x1b[r");
+
+        for i in 0..vis_height {
+            let row = mid_top + i;
+            let text = slice.get(i).map(String::as_str).unwrap_or("");
+            let _ = write!(out, "\x1b[{row};1H\x1b[0m{text}\x1b[0m\x1b[K");
+        }
+
+        let state = &self.last_snapshot.state_label;
+        if state.starts_with("LOCKED") || state.starts_with("INTERRUPTING") {
+            let indicator = clip_plain_to_width(
+                &format!("  ⚡ spark [{state}] › working… (Ctrl-C to cancel)"),
+                cols.saturating_sub(1),
+            );
+            if self.no_color {
+                let _ = write!(out, "\x1b[{input_row};1H{indicator}\x1b[K");
+            } else {
+                let _ = write!(out, "\x1b[{input_row};1H\x1b[38;5;214m{indicator}\x1b[0m\x1b[K");
+            }
+        }
+
+        self.paint_bars_locked(&mut out, cols, mid_top, mid_bot, event_row, footer_row);
+        let _ = write!(out, "\x1b8");
+        let _ = out.flush();
+    }
+
+    fn paint_bars_locked(
+        &self,
+        out: &mut std::io::StdoutLock<'_>,
+        cols: usize,
+        mid_top: usize,
+        mid_bot: usize,
+        event_row: Option<usize>,
+        footer_row: Option<usize>,
+    ) {
+        use std::io::Write as _;
+        if self.dock_mode != DockMode::Hidden {
+            let compact = self.dock_mode == DockMode::Compact;
+            let header = render_status_bar_for_width(&self.last_snapshot, cols, compact);
+            let _ = write!(out, "\x1b[1;1H");
+            if self.no_color {
+                let _ = write!(out, "[{header}]\x1b[K");
+            } else {
+                let bg = self.last_snapshot.tone().ansi_bg();
+                let _ = write!(out, "{bg}\x1b[1m {header} \x1b[0m\x1b[K");
+            }
+        }
+        if let Some(erow) = event_row {
+            let ev_label = if self.scroll_offset > 0 {
+                format!(
+                    "── ↑ transcript scrolled +{} lines (PgDn / Shift+Down to return) ──",
+                    self.scroll_offset
+                )
+            } else {
+                format!("── {} ──", self.transient_event)
+            };
+            let clipped = clip_plain_to_width(&ev_label, cols.saturating_sub(1));
+            if self.no_color {
+                let _ = write!(out, "\x1b[{erow};1H{clipped}\x1b[K");
+            } else {
+                let _ = write!(out, "\x1b[{erow};1H\x1b[38;5;242m{clipped}\x1b[0m\x1b[K");
+            }
+        }
+        if let Some(frow) = footer_row {
+            let compact = self.dock_mode == DockMode::Compact;
+            let footer = self.render_footer_text(cols, compact);
+            let _ = write!(out, "\x1b[{frow};1H");
+            if self.no_color {
+                let _ = write!(out, " {footer} \x1b[K");
+            } else {
+                let _ = write!(out, "\x1b[48;5;236m\x1b[38;5;252m {footer} \x1b[0m\x1b[K");
+            }
+        }
+        let _ = write!(out, "\x1b[{mid_top};{mid_bot}r");
+    }
+}
+
+fn clip_plain_to_width(s: &str, max_cols: usize) -> String {
+    let budget = max_cols.max(8);
+    if s.chars().count() <= budget {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(budget.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+pub fn strip_ansi_codes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_esc = false;
+    for ch in s.chars() {
+        if in_esc {
+            if ('@'..='~').contains(&ch) {
+                in_esc = false;
+            }
+        } else if ch == '\x1b' {
+            in_esc = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn wrap_ansi_line(line: &str, max_width: usize, out: &mut Vec<String>) {
+    if line.is_empty() {
+        out.push(String::new());
+        return;
+    }
+    let mut cur = String::new();
+    let mut vis = 0usize;
+    let mut in_esc = false;
+    let mut active_ansi = String::new();
+    let mut cur_esc = String::new();
+
+    for ch in line.chars() {
+        if in_esc {
+            cur.push(ch);
+            cur_esc.push(ch);
+            if ('@'..='~').contains(&ch) {
+                in_esc = false;
+                if cur_esc == "[0m" || cur_esc == "[m" {
+                    active_ansi.clear();
+                } else {
+                    active_ansi.push('\x1b');
+                    active_ansi.push_str(&cur_esc);
+                }
+                cur_esc.clear();
+            }
+        } else if ch == '\x1b' {
+            in_esc = true;
+            cur.push(ch);
+            cur_esc.clear();
+        } else {
+            if vis >= max_width {
+                if !active_ansi.is_empty() {
+                    cur.push_str("\x1b[0m");
+                }
+                out.push(cur);
+                cur = active_ansi.clone();
+                vis = 0;
+            }
+            cur.push(ch);
+            vis += 1;
+        }
+    }
+    out.push(cur);
 }
 
 #[cfg(test)]
@@ -892,5 +1419,125 @@ mod tests {
         assert!(bar_live.contains("ITL 14.5ms"));
         assert!(bar_live.contains("RAM 68%"));
         assert!(bar_live.contains("28W"));
+    }
+
+    #[test]
+    fn test_new_operator_commands_dock_mode_and_default_model_resolution() {
+        assert_eq!(parse_operator_command("/history"), Some(SparkCommand::History));
+        assert_eq!(parse_operator_command("/history clear"), Some(SparkCommand::HistoryClear));
+        assert_eq!(parse_operator_command("/session"), Some(SparkCommand::Session(String::new())));
+        assert_eq!(parse_operator_command("/sessions"), Some(SparkCommand::Sessions));
+        assert_eq!(parse_operator_command("/export markdown notes"), Some(SparkCommand::Export("markdown notes".into())));
+        assert_eq!(parse_operator_command("/search rust termios"), Some(SparkCommand::Search("rust termios".into())));
+        assert_eq!(parse_operator_command("/analyze src/main.rs"), Some(SparkCommand::Analyze("src/main.rs".into())));
+        assert_eq!(parse_operator_command("/tools list"), Some(SparkCommand::Tools("list".into())));
+
+        assert_eq!(DockMode::Fixed.next(), DockMode::Compact);
+        assert_eq!(DockMode::Compact.next(), DockMode::Hidden);
+        assert_eq!(DockMode::Hidden.next(), DockMode::Fixed);
+
+        let snap = StatusBarSnapshot::from_numops("mlx/evr-qwen", "0123456789abcdef", "IDLE", None, true);
+        let narrow = render_status_bar_for_width(&snap, 32, false);
+        assert!(narrow.chars().count() <= 30);
+        assert!(narrow.ends_with('…'));
+
+        assert_eq!(crate::evr_engine::resolve_default_model(None, Some("1")), "mlx/evr-qwen");
+        assert_eq!(crate::evr_engine::resolve_default_model(None, Some("0")), "EVR-LUNI");
+        assert_eq!(crate::evr_engine::resolve_default_model(None, None), "EVR-LUNI");
+        assert_eq!(crate::evr_engine::resolve_default_model(Some("gguf/gemma-3-12b"), Some("1")), "gguf/gemma-3-12b");
+        let alt_a = format!("{}://{}", "http", "127.0.0.1:9090");
+        let alt_b = format!("{}://{}", "http", "127.0.0.1:8081");
+        assert_eq!(crate::evr_engine::resolve_default_base_url(None, Some(&alt_a)), alt_a);
+        assert_eq!(crate::evr_engine::resolve_default_base_url(Some(&alt_b), Some(&alt_a)), alt_b);
+    }
+
+    #[test]
+    fn test_fixed_viewport_geometry_scrolling_auth_rejection_and_native_selection() {
+        let snap = StatusBarSnapshot::from_numops(
+            "mlx/evr-qwen",
+            "715d680d00112233",
+            "IDLE",
+            None,
+            true,
+        );
+        // Non-TTY viewport renders cleanly without emitting raw cursor escape corruption
+        let mut vp = TerminalViewport::new(
+            false,
+            DockMode::Fixed,
+            "session-2026-12-23-715d680d".into(),
+            snap.clone(),
+        );
+        assert_eq!(vp.input_row(), None);
+        let footer_idle = vp.render_footer_text(80, false);
+        assert!(footer_idle.contains("STATE: IDLE"));
+
+        // State update to LOCKED updates footer cancellation hint and header tone
+        let mut busy_snap = snap;
+        busy_snap.state_label = "LOCKED · job-1".into();
+        vp.update_snapshot(busy_snap);
+        assert_eq!(vp.snapshot().tone(), BarTone::Generating);
+        let footer_busy = vp.render_footer_text(80, false);
+        assert!(footer_busy.contains("Ctrl-C to cancel"));
+
+        // TTY geometry checks across Fixed, Compact, and Hidden dock modes
+        let mut tty_vp = TerminalViewport::new(
+            true,
+            DockMode::Fixed,
+            "session-2026-12-23-715d680d".into(),
+            StatusBarSnapshot::default(),
+        );
+        assert_eq!(tty_vp.row_geometry(24), Some((2, 21, Some(22), 23, Some(24))));
+        tty_vp.dock_mode = DockMode::Compact;
+        assert_eq!(tty_vp.row_geometry(24), Some((2, 22, None, 23, Some(24))));
+        tty_vp.dock_mode = DockMode::Hidden;
+        assert_eq!(tty_vp.row_geometry(24), Some((1, 23, None, 24, None)));
+
+        // Missing/rejected auth token returns AuthError on HTTP 401
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let Ok(mut s) = stream else { break };
+                let mut buf = [0u8; 1024];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /health") {
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+                }
+            }
+        });
+        let mut cfg = crate::evr_engine::EvrUniversalConfig::default();
+        cfg.base_url = format!("http://{addr}");
+        cfg.auth_token = None;
+        let auth_outcome = crate::evr_engine::EvrUniversalEngine::check_readiness(&cfg);
+        let _ = server.join();
+        assert_eq!(
+            auth_outcome,
+            ReadinessOutcome::AuthError {
+                endpoint: format!("http://{addr}")
+            }
+        );
+
+        // Native MLX enabled model entry is accepted; wrong model is rejected without silent fallback
+        let native_models = vec![EvrModelEntry {
+            id: "mlx/evr-qwen".into(),
+            owned_by: "evr-native".into(),
+            capabilities: None,
+            compatibility: Some(ModelCompatibilityInfo {
+                compatible: true,
+                unsupported: false,
+                ..Default::default()
+            }),
+        }];
+        assert!(matches!(
+            evaluate_model_switch("mlx/evr-qwen", &native_models),
+            ModelSwitchDecision::Ready { .. }
+        ));
+        assert!(matches!(
+            evaluate_model_switch("wrong/nonexistent-model", &native_models),
+            ModelSwitchDecision::Unavailable { .. }
+        ));
     }
 }

@@ -107,7 +107,7 @@ impl ActionContext {
     ) -> Self {
         let now = unix_now_secs();
         let tool_class = match tool_call.name.as_str() {
-            "write_file" | "edit_file" => "mutating",
+            "write_file" | "edit_file" | "create_tool" | "run_custom_tool" => "mutating",
             "run_command" => "verifier",
             "web_search" => "network_readonly",
             "read_file" | "list_dir" | "grep" => "diagnostic_readonly",
@@ -144,6 +144,20 @@ impl ActionContext {
                 tool_call
                     .arguments
                     .get("new_string")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.len())
+            })
+            .or_else(|| {
+                tool_call
+                    .arguments
+                    .get("python_code")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.len())
+            })
+            .or_else(|| {
+                tool_call
+                    .arguments
+                    .get("source")
                     .and_then(|v| v.as_str())
                     .map(|s| s.len())
             })
