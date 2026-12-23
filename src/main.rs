@@ -56,7 +56,13 @@ impl PathSandbox {
 
     /// Component-wise directory traversal from `root_fd` using `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`.
     /// Rejects absolute paths, `..` traversal, NUL bytes, and any symlink in intermediate components.
-    fn open_parent_dir(&self, rel: &str) -> Result<(Option<File>, CString)> {
+    /// When `create_missing` is true (used for write paths), creates missing intermediate directories
+    /// strictly beneath `root_fd` via `mkdirat` and immediately re-opens them with `O_DIRECTORY | O_NOFOLLOW`.
+    fn open_parent_dir_impl(
+        &self,
+        rel: &str,
+        create_missing: bool,
+    ) -> Result<(Option<File>, CString)> {
         let rel_path = Path::new(rel);
         if rel.is_empty() || rel_path.is_absolute() || rel.starts_with('/') {
             return Err(anyhow!("Absolute or empty paths are prohibited: {rel}"));
@@ -93,13 +99,35 @@ impl PathSandbox {
                 .as_ref()
                 .map(|f| f.as_raw_fd())
                 .unwrap_or_else(|| self.root_fd.as_raw_fd());
-            let next_fd = unsafe {
+            let mut next_fd = unsafe {
                 libc::openat(
                     parent_fd,
                     dir_cstr.as_ptr(),
                     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                 )
             };
+            if next_fd < 0 && create_missing {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::NotFound {
+                    let mk_rc = unsafe { libc::mkdirat(parent_fd, dir_cstr.as_ptr(), 0o755) };
+                    if mk_rc < 0 {
+                        let mk_err = io::Error::last_os_error();
+                        if mk_err.kind() != io::ErrorKind::AlreadyExists {
+                            return Err(anyhow!(
+                                "Sandbox mkdirat failed at '{}': {mk_err}",
+                                dir_os.to_string_lossy()
+                            ));
+                        }
+                    }
+                    next_fd = unsafe {
+                        libc::openat(
+                            parent_fd,
+                            dir_cstr.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                }
+            }
             if next_fd < 0 {
                 let err = io::Error::last_os_error();
                 return Err(anyhow!(
@@ -111,6 +139,10 @@ impl PathSandbox {
         }
 
         Ok((current_dir, leaf_cstr))
+    }
+
+    fn open_parent_dir(&self, rel: &str) -> Result<(Option<File>, CString)> {
+        self.open_parent_dir_impl(rel, false)
     }
 
     /// Opens file for reading strictly beneath the workspace using component-wise `openat` + `O_NOFOLLOW`.
@@ -174,7 +206,7 @@ impl PathSandbox {
     /// Opens file for writing strictly beneath the workspace using component-wise `openat` + `O_NOFOLLOW`.
     /// Rejects symlinks and hard-linked files (`nlink > 1`) before truncating.
     pub fn open_write(&self, rel: &str) -> Result<File> {
-        let (parent_guard, leaf_cstr) = self.open_parent_dir(rel)?;
+        let (parent_guard, leaf_cstr) = self.open_parent_dir_impl(rel, true)?;
         let dir_fd = parent_guard
             .as_ref()
             .map(|f| f.as_raw_fd())
@@ -223,7 +255,7 @@ impl PathSandbox {
             ));
         }
 
-        let (parent_guard, leaf_cstr) = self.open_parent_dir(rel)?;
+        let (parent_guard, leaf_cstr) = self.open_parent_dir_impl(rel, true)?;
         let dir_fd = parent_guard
             .as_ref()
             .map(|f| f.as_raw_fd())
@@ -351,6 +383,19 @@ pub trait LocalTool: Send + Sync {
     async fn execute(&self, args: serde_json::Value) -> Result<String>;
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadFileArgs {
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteFileArgs {
+    path: String,
+    content: String,
+}
+
 pub struct ScopedReadFile {
     sandbox: Arc<PathSandbox>,
 }
@@ -374,15 +419,14 @@ impl LocalTool for ScopedReadFile {
     }
 
     async fn execute(&self, args: serde_json::Value) -> Result<String> {
-        let rel_path = args["path"]
-            .as_str()
-            .ok_or_else(|| anyhow!("Missing 'path' parameter"))?;
-        if sandbox_cmd::is_read_denied(rel_path) {
-            return Err(anyhow!("Access denied to sensitive path: {rel_path}"));
+        let parsed: ReadFileArgs =
+            serde_json::from_value(args).map_err(|e| anyhow!("Invalid read_file args: {e}"))?;
+        if sandbox_cmd::is_read_denied(&parsed.path) {
+            return Err(anyhow!("Access denied to sensitive path: {}", parsed.path));
         }
 
         self.sandbox
-            .read_to_string_bounded(rel_path, MAX_READ_BYTES)
+            .read_to_string_bounded(&parsed.path, MAX_READ_BYTES)
     }
 }
 
@@ -409,24 +453,21 @@ impl LocalTool for ScopedWriteFile {
     }
 
     async fn execute(&self, args: serde_json::Value) -> Result<String> {
-        let rel_path = args["path"]
-            .as_str()
-            .ok_or_else(|| anyhow!("Missing 'path' parameter"))?;
-        if sandbox_cmd::is_read_denied(rel_path) {
-            return Err(anyhow!("Access denied to sensitive path: {rel_path}"));
+        let parsed: WriteFileArgs =
+            serde_json::from_value(args).map_err(|e| anyhow!("Invalid write_file args: {e}"))?;
+        if sandbox_cmd::is_read_denied(&parsed.path) {
+            return Err(anyhow!("Access denied to sensitive path: {}", parsed.path));
         }
-        let content = args["content"]
-            .as_str()
-            .ok_or_else(|| anyhow!("Missing 'content' parameter"))?;
 
-        if content.len() > MAX_WRITE_BYTES {
+        if parsed.content.len() > MAX_WRITE_BYTES {
             return Err(anyhow!(
                 "Content size exceeds write budget ({} bytes)",
                 MAX_WRITE_BYTES
             ));
         }
 
-        self.sandbox.write_atomic(rel_path, content.as_bytes())?;
+        self.sandbox
+            .write_atomic(&parsed.path, parsed.content.as_bytes())?;
 
         Ok("File write committed successfully.".to_string())
     }
@@ -809,6 +850,9 @@ pub struct LocalSparkAgent {
     context_handler: Option<context::ContextHandler>,
     context_manager: Option<std::sync::Mutex<context::ContextManager>>,
     viewport: Option<Arc<std::sync::Mutex<ui::TerminalViewport>>>,
+    #[cfg(test)]
+    test_approval_queue:
+        std::sync::Mutex<std::collections::VecDeque<line_editor::ApprovalDecision>>,
 }
 
 const MAX_L0_MEMORY_BYTES: usize = 1200;
@@ -853,9 +897,18 @@ impl LocalSparkAgent {
             context_handler: None,
             context_manager: None,
             viewport: None,
+            #[cfg(test)]
+            test_approval_queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
         };
         agent.rebuild_system_prompt();
         agent
+    }
+
+    #[cfg(test)]
+    pub fn push_test_approval(&self, decision: line_editor::ApprovalDecision) {
+        if let Ok(mut q) = self.test_approval_queue.lock() {
+            q.push_back(decision);
+        }
     }
 
     pub fn set_viewport(&mut self, vp: Option<Arc<std::sync::Mutex<ui::TerminalViewport>>>) {
@@ -978,6 +1031,7 @@ impl LocalSparkAgent {
             last_completion_tokens: None,
             last_finish_reason: None,
             recorded_tools: Vec::new(),
+            mutation_records: Vec::new(),
             web_search_succeeded: false,
             verified_search_sources: Vec::new(),
         })
@@ -1035,6 +1089,7 @@ impl LocalSparkAgent {
             last_completion_tokens: None,
             last_finish_reason: None,
             recorded_tools: Vec::new(),
+            mutation_records: Vec::new(),
             web_search_succeeded: false,
             verified_search_sources: Vec::new(),
         })
@@ -1237,6 +1292,21 @@ impl LocalSparkAgent {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MutationRecord {
+    pub tool: String,
+    pub target_path: Option<String>,
+    pub requested: bool,
+    pub approval_requested: bool,
+    pub approval_result: Option<String>,
+    pub started: bool,
+    pub completed: bool,
+    pub failed: bool,
+    pub denied: bool,
+    pub result_sha256: Option<String>,
+    pub error: Option<String>,
+}
+
 pub struct Session<'a> {
     agent: &'a LocalSparkAgent,
     inference: InferenceSession,
@@ -1248,6 +1318,7 @@ pub struct Session<'a> {
     last_completion_tokens: Option<usize>,
     last_finish_reason: Option<String>,
     recorded_tools: Vec<session_store::ToolRecordSummary>,
+    mutation_records: Vec<MutationRecord>,
     web_search_succeeded: bool,
     verified_search_sources: Vec<(String, String)>,
 }
@@ -1278,6 +1349,11 @@ impl<'a> Session<'a> {
     pub fn recorded_tools(&self) -> &[session_store::ToolRecordSummary] {
         &self.recorded_tools
     }
+
+    pub fn mutation_records(&self) -> &[MutationRecord] {
+        &self.mutation_records
+    }
+
     pub async fn run_until_yield(&mut self, max_iterations: usize) -> Result<AgentOutcome> {
         for _step in 1..=max_iterations {
             if self.cancel.load(Ordering::Relaxed) {
@@ -1349,11 +1425,13 @@ impl<'a> Session<'a> {
 
             match decision {
                 AgentDecision::FinalAnswer(answer) => {
-                    let verified_answer = web_search::enforce_search_truthfulness(
+                    let search_checked = web_search::enforce_search_truthfulness(
                         &answer,
                         self.web_search_succeeded,
                         &self.verified_search_sources,
                     );
+                    let verified_answer =
+                        enforce_mutation_truthfulness(&search_checked, &self.mutation_records);
                     return Ok(AgentOutcome::Success(verified_answer));
                 }
                 AgentDecision::AskUser(question) => {
@@ -1374,12 +1452,33 @@ impl<'a> Session<'a> {
                         rule_core::ActionContext::from_tool_call(&tool_call, &ws_root, false);
                     let pre_decision = self.agent.rule_core.evaluate(&action_ctx);
                     let tool_class = action_ctx.tool_class.as_str();
-                    let artifact_refs: Vec<String> = tool_call
+                    let raw_target_path = tool_call
                         .arguments
                         .get("path")
                         .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let artifact_refs: Vec<String> = raw_target_path
+                        .as_deref()
                         .map(|p| vec![sandbox_cmd::canonicalize_artifact_ref(&ws_root, p)])
                         .unwrap_or_default();
+                    let is_mutating_tool = tool_class == "mutating"
+                        || matches!(
+                            tool_call.name.as_str(),
+                            "write_file" | "edit_file" | "create_tool" | "run_custom_tool"
+                        );
+                    let mut mutation_rec = is_mutating_tool.then(|| MutationRecord {
+                        tool: tool_call.name.clone(),
+                        target_path: raw_target_path.clone(),
+                        requested: true,
+                        approval_requested: false,
+                        approval_result: None,
+                        started: false,
+                        completed: false,
+                        failed: false,
+                        denied: false,
+                        result_sha256: None,
+                        error: None,
+                    });
 
                     if let Some(cfg) = &self.agent.evr_cfg {
                         evr_engine::EvrUniversalEngine::publish_event(
@@ -1399,6 +1498,12 @@ impl<'a> Session<'a> {
                     }
 
                     if pre_decision.decision.is_denied() {
+                        if let Some(mut rec) = mutation_rec.take() {
+                            rec.denied = true;
+                            rec.approval_result = Some("rule_core_denied".to_string());
+                            rec.error = Some(pre_decision.reason.clone());
+                            self.mutation_records.push(rec);
+                        }
                         if let Some(cfg) = &self.agent.evr_cfg {
                             evr_engine::EvrUniversalEngine::publish_event(
                                 cfg,
@@ -1471,9 +1576,29 @@ impl<'a> Session<'a> {
                                 == rule_core::Effect::RequireApproval
                                 || tool.requires_approval();
                             if needs_approval {
-                                let approved = self.request_approval_async(&tool_call).await?;
-                                if !approved {
+                                if let Some(ref mut rec) = mutation_rec {
+                                    rec.approval_requested = true;
+                                }
+                                let decision = self.request_approval_async(&tool_call).await?;
+                                if let Some(ref mut rec) = mutation_rec {
+                                    rec.approval_result = Some(decision.as_str().to_string());
+                                }
+                                if !decision.is_approved() {
                                     blocked_or_denied = true;
+                                    if let Some(mut rec) = mutation_rec.take() {
+                                        rec.denied = true;
+                                        rec.error = Some(format!("operator_{}", decision.as_str()));
+                                        self.mutation_records.push(rec);
+                                    }
+                                    if matches!(
+                                        decision,
+                                        line_editor::ApprovalDecision::Cancelled
+                                            | line_editor::ApprovalDecision::Interrupted
+                                    ) && self.cancel.load(Ordering::Relaxed)
+                                    {
+                                        return Ok(AgentOutcome::Cancelled);
+                                    }
+                                    let reason_label = format!("operator {}", decision.as_str());
                                     if let Some(cfg) = &self.agent.evr_cfg {
                                         evr_engine::EvrUniversalEngine::publish_event(
                                             cfg,
@@ -1495,7 +1620,7 @@ impl<'a> Session<'a> {
                                                 "stderr_bytes_seen": 0,
                                                 "truncated": false,
                                                 "success": false,
-                                                "reason": "operator_rejected",
+                                                "reason": format!("operator_{}", decision.as_str()),
                                                 "redaction_applied": true,
                                             }),
                                         );
@@ -1507,18 +1632,26 @@ impl<'a> Session<'a> {
                                             &tool_call.arguments,
                                         ),
                                         policy: "denied".to_string(),
-                                        result: "operator rejected".to_string(),
+                                        result: reason_label.clone(),
                                     });
                                     self.agent.emit_ui_block(&format!(
                                         "\n{}",
                                         ui::render_tool_denied(
                                             &tool_call.name,
                                             &tool_call.arguments,
-                                            "operator rejected"
+                                            &reason_label
                                         )
                                     ));
-                                    "Tool execution rejected by user.".to_string()
+                                    format!(
+                                        "Tool execution rejected by user ({}).",
+                                        decision.as_str()
+                                    )
                                 } else if self.cancel.load(Ordering::Relaxed) {
+                                    if let Some(mut rec) = mutation_rec.take() {
+                                        rec.denied = true;
+                                        rec.error = Some("cancelled".to_string());
+                                        self.mutation_records.push(rec);
+                                    }
                                     return Ok(AgentOutcome::Cancelled);
                                 } else {
                                     // Re-evaluate RuleCore with has_valid_approval=true right after operator approval.
@@ -1529,6 +1662,11 @@ impl<'a> Session<'a> {
                                         self.agent.rule_core.evaluate(&approved_ctx);
                                     if post_decision.decision != rule_core::Effect::Allow {
                                         blocked_or_denied = true;
+                                        if let Some(mut rec) = mutation_rec.take() {
+                                            rec.denied = true;
+                                            rec.error = Some(post_decision.reason.clone());
+                                            self.mutation_records.push(rec);
+                                        }
                                         if let Some(cfg) = &self.agent.evr_cfg {
                                             evr_engine::EvrUniversalEngine::publish_event(
                                                 cfg,
@@ -1562,6 +1700,9 @@ impl<'a> Session<'a> {
                                             post_decision.decision_id, post_decision.reason
                                         )
                                     } else if tool_call.name == "run_command" {
+                                        if let Some(ref mut rec) = mutation_rec {
+                                            rec.started = true;
+                                        }
                                         let argv: Vec<String> = tool_call
                                             .arguments
                                             .get("argv")
@@ -1582,11 +1723,12 @@ impl<'a> Session<'a> {
                                         let use_sandbox = std::env::var("SPARK_OS_SANDBOX")
                                             .map(|v| v != "0")
                                             .unwrap_or(true);
-                                        match sandbox_cmd::execute_confined_command(
+                                        match sandbox_cmd::execute_confined_command_cancellable(
                                             &argv,
                                             &ws_root,
                                             timeout_secs,
                                             use_sandbox,
+                                            Some(&self.cancel),
                                         )
                                         .await
                                         {
@@ -1604,11 +1746,71 @@ impl<'a> Session<'a> {
                                                 format!("Execution failure: {err}")
                                             }
                                         }
+                                    } else if tool_call.name == "run_custom_tool" {
+                                        // Invalidate verification state BEFORE attempting any mutating tool.
+                                        self.last_verifier_outcome = None;
+                                        self.last_verifier_name = None;
+                                        if let Some(ref mut rec) = mutation_rec {
+                                            rec.started = true;
+                                        }
+                                        match custom_tools::parse_run_custom_tool_args(
+                                            tool_call.arguments.clone(),
+                                        ) {
+                                            Ok((name, arg_str)) => {
+                                                let reg = custom_tools::CustomToolsRegistry::new(
+                                                    custom_tools::resolve_tools_dir(),
+                                                );
+                                                match reg
+                                                    .run_tool_cancellable(
+                                                        &name,
+                                                        &arg_str,
+                                                        &ws_root,
+                                                        true,
+                                                        Some(&self.cancel),
+                                                    )
+                                                    .await
+                                                {
+                                                    Ok(out) if out.cancelled => {
+                                                        if let Some(mut rec) = mutation_rec.take() {
+                                                            rec.failed = true;
+                                                            rec.error = out.failure_reason.clone();
+                                                            self.mutation_records.push(rec);
+                                                        }
+                                                        return Ok(AgentOutcome::Cancelled);
+                                                    }
+                                                    Ok(out) => {
+                                                        match custom_tools::format_custom_tool_outcome(
+                                                            out,
+                                                        ) {
+                                                            Ok(res) => {
+                                                                exec_ok = Some(true);
+                                                                res
+                                                            }
+                                                            Err(err) => {
+                                                                exec_ok = Some(false);
+                                                                format!("Execution failure: {err}")
+                                                            }
+                                                        }
+                                                    }
+                                                    Err(err) => {
+                                                        exec_ok = Some(false);
+                                                        format!("Execution failure: {err}")
+                                                    }
+                                                }
+                                            }
+                                            Err(err) => {
+                                                exec_ok = Some(false);
+                                                format!("Execution failure: {err}")
+                                            }
+                                        }
                                     } else {
                                         // Invalidate verification state BEFORE attempting any mutating tool.
                                         if tool_class == "mutating" {
                                             self.last_verifier_outcome = None;
                                             self.last_verifier_name = None;
+                                        }
+                                        if let Some(ref mut rec) = mutation_rec {
+                                            rec.started = true;
                                         }
                                         match tool.execute(tool_call.arguments.clone()).await {
                                             Ok(res) => {
@@ -1628,6 +1830,9 @@ impl<'a> Session<'a> {
                                     self.last_verifier_outcome = None;
                                     self.last_verifier_name = None;
                                 }
+                                if let Some(ref mut rec) = mutation_rec {
+                                    rec.started = true;
+                                }
                                 match tool.execute(tool_call.arguments.clone()).await {
                                     Ok(res) => {
                                         exec_ok = Some(true);
@@ -1645,6 +1850,26 @@ impl<'a> Session<'a> {
                             format!("Error: Tool '{}' not recognized.", tool_call.name)
                         }
                     };
+
+                    if let Some(mut rec) = mutation_rec.take() {
+                        if exec_ok == Some(true) {
+                            rec.completed = true;
+                            if let Some(ref rel) = rec.target_path {
+                                if let Ok(sb) = PathSandbox::new(&ws_root) {
+                                    if let Ok(content) =
+                                        sb.read_to_string_bounded(rel, MAX_READ_BYTES)
+                                    {
+                                        rec.result_sha256 =
+                                            Some(sandbox_cmd::sha256_hex(content.as_bytes()));
+                                    }
+                                }
+                            }
+                        } else {
+                            rec.failed = true;
+                            rec.error = Some(observation.clone());
+                        }
+                        self.mutation_records.push(rec);
+                    }
 
                     if !blocked_or_denied {
                         if tool_call.name == "web_search" && exec_ok == Some(true) {
@@ -1747,49 +1972,232 @@ impl<'a> Session<'a> {
         self.run_until_yield(max_iterations).await
     }
 
-    async fn request_approval_async(&self, tool: &ToolCall) -> Result<bool> {
+    async fn request_approval_async(
+        &self,
+        tool: &ToolCall,
+    ) -> Result<line_editor::ApprovalDecision> {
+        #[cfg(test)]
+        if let Ok(mut q) = self.agent.test_approval_queue.lock() {
+            if let Some(decision) = q.pop_front() {
+                return Ok(decision);
+            }
+        }
+
         let name = tool.name.clone();
         let args_pretty = serde_json::to_string_pretty(&tool.arguments)
             .unwrap_or_else(|_| tool.arguments.to_string());
         let cancel = self.cancel.clone();
         let vp = self.agent.viewport.clone();
 
-        tokio::select! {
-            res = tokio::task::spawn_blocking(move || {
-                let allow_non_tty = std::env::var("SPARK_ACCEPTANCE_STDIN_APPROVAL").as_deref() == Ok("1");
-                let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 };
-                if !is_tty && !allow_non_tty {
-                    eprintln!("[SECURITY AUDIT] Non-TTY stdin rejected execution of '{name}' (fail-closed).");
-                    return Ok(false);
-                }
-                let audit_msg = format!("\n[SECURITY AUDIT] Authorize execution of '{name}' with arguments:\n{args_pretty}");
-                if let Some(ref vp_arc) = vp {
-                    if let Ok(mut guard) = vp_arc.lock() {
-                        guard.push_block(&audit_msg);
-                    }
-                    let vp_for_row = vp_arc.clone();
-                    return line_editor::read_confirmation_at("  Allow execution? [y/N]: ", move || {
-                        vp_for_row.lock().ok().and_then(|g| g.input_row())
-                    });
-                }
-                println!("{audit_msg}");
-                line_editor::read_confirmation("Allow? [y/N]: ")
-            }) => {
-                res.map_err(|e| anyhow!("Approval task panicked: {e}"))?
+        let decision = tokio::task::spawn_blocking(move || {
+            let allow_non_tty =
+                std::env::var("SPARK_ACCEPTANCE_STDIN_APPROVAL").as_deref() == Ok("1");
+            let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 };
+            if !is_tty && !allow_non_tty {
+                eprintln!(
+                    "[SECURITY AUDIT] Non-TTY stdin rejected execution of '{name}' (fail-closed)."
+                );
+                return Ok(line_editor::ApprovalDecision::NonTtyRejected);
             }
-            _ = async {
-                while !cancel.load(Ordering::Relaxed) {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+            let audit_msg = format!(
+                "\n[SECURITY AUDIT] Authorize execution of '{name}' with arguments:\n{args_pretty}"
+            );
+            let timeout = Some(Duration::from_secs(60));
+            if let Some(ref vp_arc) = vp {
+                if let Ok(mut guard) = vp_arc.lock() {
+                    guard.push_block(&audit_msg);
                 }
-            } => {
-                Ok(false)
+                let vp_for_row = vp_arc.clone();
+                return line_editor::read_confirmation_with_cancel(
+                    "  Allow execution? [y/N]: ",
+                    move || vp_for_row.lock().ok().and_then(|g| g.input_row()),
+                    Some(&cancel),
+                    timeout,
+                );
             }
-            _ = tokio::time::sleep(Duration::from_secs(60)) => {
-                self.agent.emit_ui_block("\n[SECURITY AUDIT] Approval request timed out after 60s.");
-                Ok(false)
+            println!("{audit_msg}");
+            line_editor::read_confirmation_with_cancel(
+                "Allow? [y/N]: ",
+                || None,
+                Some(&cancel),
+                timeout,
+            )
+        })
+        .await
+        .map_err(|e| anyhow!("Approval task panicked: {e}"))??;
+
+        if decision == line_editor::ApprovalDecision::TimedOut {
+            self.agent
+                .emit_ui_block("\n[SECURITY AUDIT] Approval request timed out after 60s.");
+        }
+        Ok(decision)
+    }
+}
+
+pub const UNVERIFIED_MUTATION_BANNER: &str = "Unverified action claim:\nThe model said a file changed, but no successful mutating tool execution was recorded.";
+
+/// Enforces mutation truthfulness on `FinalAnswer`: if the model retrospectively claims
+/// that a file was created/written/edited/deleted/renamed/saved in this job, but no
+/// mutating tool completed successfully, prepends an explicit warning while preserving
+/// the original model response. Plans, suggestions, and hypotheticals are not flagged.
+pub fn enforce_mutation_truthfulness(answer: &str, mutations: &[MutationRecord]) -> String {
+    if mutations.iter().any(|m| m.completed) {
+        return answer.to_string();
+    }
+    if claims_completed_file_mutation(answer) {
+        format!("{UNVERIFIED_MUTATION_BANNER}\n\n{answer}")
+    } else {
+        answer.to_string()
+    }
+}
+
+fn claims_completed_file_mutation(text: &str) -> bool {
+    let non_claim_markers = [
+        "would ",
+        "could ",
+        "should ",
+        "can ",
+        "will ",
+        "going to ",
+        "plan to ",
+        "planning to ",
+        "if you want",
+        "if you'd like",
+        "if you would like",
+        "next step",
+        "let me know",
+        "did not ",
+        "didn't ",
+        "not created",
+        "not written",
+        "not modified",
+        "not edited",
+        "not saved",
+        "not deleted",
+        "not renamed",
+        "was not ",
+        "wasn't ",
+        "failed to ",
+        "could not ",
+        "unable to ",
+        "no file",
+        "nothing was ",
+        "haven't ",
+        "have not ",
+        "to create ",
+        "to write ",
+        "to edit ",
+        "to save ",
+        "to delete ",
+        "to update ",
+    ];
+
+    let retrospective_verbs = [
+        "created ",
+        "wrote ",
+        "written ",
+        "edited ",
+        "updated ",
+        "modified ",
+        "saved ",
+        "deleted ",
+        "removed ",
+        "renamed ",
+        "patched ",
+        "has been created",
+        "has been written",
+        "has been saved",
+        "has been updated",
+        "has been modified",
+        "has been deleted",
+        "has been renamed",
+        "was created",
+        "was written",
+        "was saved",
+        "was updated",
+        "was modified",
+        "was deleted",
+        "was renamed",
+        "been created",
+        "been written",
+        "been saved",
+        "been updated",
+        "been modified",
+        "been deleted",
+        "been renamed",
+        "successfully wrote",
+        "successfully created",
+        "successfully saved",
+        "successfully edited",
+        "successfully updated",
+        "successfully deleted",
+        "successfully renamed",
+    ];
+
+    let file_indicators = [
+        "file",
+        "path",
+        "scratch/",
+        ".txt",
+        ".rs",
+        ".py",
+        ".md",
+        ".json",
+        ".toml",
+        ".sh",
+        ".yaml",
+        ".yml",
+        ".ts",
+        ".js",
+        "/",
+        "directory",
+        "script",
+        "manifest",
+        "config",
+    ];
+
+    for raw_line in text.lines() {
+        for raw_sentence in split_sentences_preserving_filenames(raw_line) {
+            let trimmed = raw_sentence.trim();
+            if trimmed.is_empty() || trimmed.ends_with('?') {
+                continue;
+            }
+            let lower = format!(" {} ", trimmed.to_ascii_lowercase());
+            if non_claim_markers.iter().any(|m| lower.contains(m)) {
+                continue;
+            }
+            let has_verb = retrospective_verbs.iter().any(|v| lower.contains(v));
+            let has_file = file_indicators.iter().any(|f| lower.contains(f));
+            if has_verb && has_file {
+                return true;
             }
         }
     }
+    false
+}
+
+fn split_sentences_preserving_filenames(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = line.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'.' || b == b'!' || b == b'?' {
+            let at_end = i + 1 >= bytes.len();
+            let next_is_ws = !at_end && bytes[i + 1].is_ascii_whitespace();
+            if at_end || next_is_ws {
+                let end = if b == b'?' { i + 1 } else { i };
+                out.push(&line[start..end]);
+                start = i + 1;
+            }
+        }
+        i += 1;
+    }
+    if start < bytes.len() {
+        out.push(&line[start..]);
+    }
+    out
 }
 
 fn extract_verified_urls_from_observation(obs: &str) -> Vec<(String, String)> {
@@ -4331,6 +4739,363 @@ mod tests {
             deltas[0].contains("MUST_APPEAR_IN_OUTGOING_PROMPT_42"),
             "outgoing prompt must contain .spark/project-memory.md content"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_phase1_write_file_creates_missing_parent_dir_and_rejects_unknown_fields(
+    ) -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon_ws = ws.path().canonicalize()?;
+        let sandbox = Arc::new(PathSandbox::new(&canon_ws)?);
+        let writer = ScopedWriteFile::new(sandbox.clone());
+        let reader = ScopedReadFile::new(sandbox.clone());
+
+        // scratch/ does not exist yet; write_file must safely create it via mkdirat + O_NOFOLLOW.
+        let res = writer
+            .execute(serde_json::json!({
+                "path": "scratch/spark-approval-test.txt",
+                "content": "Spark approval test"
+            }))
+            .await?;
+        assert!(res.contains("committed successfully"));
+        let disk = std::fs::read_to_string(canon_ws.join("scratch/spark-approval-test.txt"))?;
+        assert_eq!(disk, "Spark approval test");
+
+        // Unknown fields on read_file / write_file must be rejected.
+        assert!(writer
+            .execute(serde_json::json!({
+                "path": "scratch/other.txt",
+                "content": "hi",
+                "unexpected": true
+            }))
+            .await
+            .is_err());
+        assert!(reader
+            .execute(serde_json::json!({
+                "path": "scratch/spark-approval-test.txt",
+                "extra": 123
+            }))
+            .await
+            .is_err());
+
+        // Symlinked intermediate directory must still be rejected even with create_missing=true.
+        let outside = tempfile::tempdir()?;
+        std::os::unix::fs::symlink(outside.path(), canon_ws.join("evil_dir"))?;
+        assert!(
+            writer
+                .execute(serde_json::json!({
+                    "path": "evil_dir/pwn.txt",
+                    "content": "nope"
+                }))
+                .await
+                .is_err(),
+            "symlinked intermediate dir must be rejected"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_phase2_mutation_truthfulness_1_successful_write_truthful_answer() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon_ws = ws.path().canonicalize()?;
+        let sandbox = Arc::new(PathSandbox::new(&canon_ws)?);
+
+        let scripted = vec![
+            GenerationResult {
+                text: r#"{"action": "call_tool", "payload": {"name": "write_file", "arguments": {"path": "scratch/spark-approval-test.txt", "content": "Spark approval test"}}}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 40,
+                generated_tokens: 20,
+            },
+            GenerationResult {
+                text: r#"{"action": "final_answer", "payload": "I created scratch/spark-approval-test.txt with the requested text."}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 50,
+                generated_tokens: 15,
+            },
+        ];
+
+        let (handle, _worker) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let mut agent = LocalSparkAgent::new(handle);
+        let cfg = evr_engine::EvrUniversalConfig::default();
+        agent.set_telemetry_config(cfg, canon_ws.clone());
+        agent.register_tool(Box::new(ScopedWriteFile::new(sandbox)));
+        agent.push_test_approval(line_editor::ApprovalDecision::Approved);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut session = agent
+            .start("Create scratch/spark-approval-test.txt", cancel)
+            .await?;
+        let outcome = session.run_until_yield(4).await?;
+
+        match outcome {
+            AgentOutcome::Success(ans) => {
+                assert!(!ans.contains("Unverified action claim:"));
+                assert!(ans.contains("scratch/spark-approval-test.txt"));
+            }
+            other => panic!("expected Success, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(canon_ws.join("scratch/spark-approval-test.txt"))?,
+            "Spark approval test"
+        );
+        let recs = session.mutation_records();
+        assert_eq!(recs.len(), 1);
+        assert!(
+            recs[0].requested && recs[0].approval_requested && recs[0].started && recs[0].completed
+        );
+        assert!(!recs[0].failed && !recs[0].denied);
+        assert_eq!(recs[0].approval_result.as_deref(), Some("approved"));
+        assert_eq!(
+            recs[0].result_sha256.as_deref(),
+            Some(sandbox_cmd::sha256_hex(b"Spark approval test").as_str())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_phase2_mutation_truthfulness_2_denied_write_false_claim() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon_ws = ws.path().canonicalize()?;
+        let sandbox = Arc::new(PathSandbox::new(&canon_ws)?);
+
+        let scripted = vec![
+            GenerationResult {
+                text: r#"{"action": "call_tool", "payload": {"name": "write_file", "arguments": {"path": "scratch/denied.txt", "content": "nope"}}}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 40,
+                generated_tokens: 20,
+            },
+            GenerationResult {
+                text: r#"{"action": "final_answer", "payload": "I created scratch/denied.txt for you."}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 50,
+                generated_tokens: 15,
+            },
+        ];
+
+        let (handle, _worker) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let mut agent = LocalSparkAgent::new(handle);
+        let cfg = evr_engine::EvrUniversalConfig::default();
+        agent.set_telemetry_config(cfg, canon_ws.clone());
+        agent.register_tool(Box::new(ScopedWriteFile::new(sandbox)));
+        agent.push_test_approval(line_editor::ApprovalDecision::Rejected);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut session = agent.start("Create scratch/denied.txt", cancel).await?;
+        let outcome = session.run_until_yield(4).await?;
+
+        match outcome {
+            AgentOutcome::Success(ans) => {
+                assert!(ans.starts_with(UNVERIFIED_MUTATION_BANNER));
+                assert!(ans.contains("I created scratch/denied.txt for you."));
+            }
+            other => panic!("expected Success with warning, got {other:?}"),
+        }
+        assert!(!canon_ws.join("scratch/denied.txt").exists());
+        let recs = session.mutation_records();
+        assert_eq!(recs.len(), 1);
+        assert!(recs[0].denied && !recs[0].completed && !recs[0].started);
+        assert_eq!(recs[0].approval_result.as_deref(), Some("rejected"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_phase2_mutation_truthfulness_3_failed_write_false_claim() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon_ws = ws.path().canonicalize()?;
+        let sandbox = Arc::new(PathSandbox::new(&canon_ws)?);
+
+        // Attempt to write through an existing symlink -> approved, started, fails inside sandbox.
+        let outside = tempfile::tempdir()?;
+        let ext_file = outside.path().join("target.txt");
+        std::fs::write(&ext_file, "keep")?;
+        std::os::unix::fs::symlink(&ext_file, canon_ws.join("link.txt"))?;
+
+        let scripted = vec![
+            GenerationResult {
+                text: r#"{"action": "call_tool", "payload": {"name": "write_file", "arguments": {"path": "link.txt", "content": "overwrite"}}}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 40,
+                generated_tokens: 20,
+            },
+            GenerationResult {
+                text: r#"{"action": "final_answer", "payload": "Successfully wrote link.txt."}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 50,
+                generated_tokens: 15,
+            },
+        ];
+
+        let (handle, _worker) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let mut agent = LocalSparkAgent::new(handle);
+        let cfg = evr_engine::EvrUniversalConfig::default();
+        agent.set_telemetry_config(cfg, canon_ws.clone());
+        agent.register_tool(Box::new(ScopedWriteFile::new(sandbox)));
+        agent.push_test_approval(line_editor::ApprovalDecision::Approved);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut session = agent.start("Write link.txt", cancel).await?;
+        let outcome = session.run_until_yield(4).await?;
+
+        match outcome {
+            AgentOutcome::Success(ans) => {
+                assert!(ans.starts_with(UNVERIFIED_MUTATION_BANNER));
+                assert!(ans.contains("Successfully wrote link.txt."));
+            }
+            other => panic!("expected Success with warning, got {other:?}"),
+        }
+        let recs = session.mutation_records();
+        assert_eq!(recs.len(), 1);
+        assert!(recs[0].started && recs[0].failed && !recs[0].completed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_phase2_mutation_truthfulness_4_ask_user_without_tool_execution() -> Result<()> {
+        let scripted = vec![
+            GenerationResult {
+                text: r#"{"action": "ask_user", "payload": "Should I create scratch/notes.txt?"}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 40,
+                generated_tokens: 15,
+            },
+            GenerationResult {
+                text: r#"{"action": "final_answer", "payload": "I have written scratch/notes.txt with your notes."}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 50,
+                generated_tokens: 15,
+            },
+        ];
+
+        let (handle, _worker) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let agent = LocalSparkAgent::new(handle);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut session = agent.start("Create notes", cancel).await?;
+
+        assert_eq!(
+            session.run_until_yield(3).await?,
+            AgentOutcome::NeedsClarification("Should I create scratch/notes.txt?".into())
+        );
+        let outcome = session.resume("yes", 3).await?;
+        match outcome {
+            AgentOutcome::Success(ans) => {
+                assert!(ans.starts_with(UNVERIFIED_MUTATION_BANNER));
+                assert!(ans.contains("I have written scratch/notes.txt with your notes."));
+            }
+            other => panic!("expected Success with warning, got {other:?}"),
+        }
+        assert!(session.mutation_records().is_empty());
+
+        // Ordinary plans, suggestions, and hypotheticals must NOT be flagged.
+        let plan =
+            "I can create scratch/notes.txt if you want. Next step: we would update config.toml.";
+        assert_eq!(enforce_mutation_truthfulness(plan, &[]), plan);
+        let negation = "I did not modify scratch/notes.txt because permission was denied.";
+        assert_eq!(enforce_mutation_truthfulness(negation, &[]), negation);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_phase2_mutation_truthfulness_5_readonly_tool_false_claim() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon_ws = ws.path().canonicalize()?;
+        std::fs::write(canon_ws.join("readme.txt"), "hello world")?;
+        let sandbox = Arc::new(PathSandbox::new(&canon_ws)?);
+
+        let scripted = vec![
+            GenerationResult {
+                text: r#"{"action": "call_tool", "payload": {"name": "read_file", "arguments": {"path": "readme.txt"}}}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 40,
+                generated_tokens: 18,
+            },
+            GenerationResult {
+                text: r#"{"action": "final_answer", "payload": "I updated readme.txt with the new heading."}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 55,
+                generated_tokens: 15,
+            },
+        ];
+
+        let (handle, _worker) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let mut agent = LocalSparkAgent::new(handle);
+        let cfg = evr_engine::EvrUniversalConfig::default();
+        agent.set_telemetry_config(cfg, canon_ws);
+        agent.register_tool(Box::new(ScopedReadFile::new(sandbox)));
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut session = agent.start("Update readme.txt", cancel).await?;
+        let outcome = session.run_until_yield(4).await?;
+
+        match outcome {
+            AgentOutcome::Success(ans) => {
+                assert!(ans.starts_with(UNVERIFIED_MUTATION_BANNER));
+                assert!(ans.contains("I updated readme.txt with the new heading."));
+            }
+            other => panic!("expected Success with warning, got {other:?}"),
+        }
+        assert!(session.mutation_records().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_phase2_mutation_truthfulness_6_multiple_mutations_in_one_job() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon_ws = ws.path().canonicalize()?;
+        let sandbox = Arc::new(PathSandbox::new(&canon_ws)?);
+
+        let scripted = vec![
+            GenerationResult {
+                text: r#"{"action": "call_tool", "payload": {"name": "write_file", "arguments": {"path": "scratch/first.txt", "content": "one"}}}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 40,
+                generated_tokens: 20,
+            },
+            GenerationResult {
+                text: r#"{"action": "call_tool", "payload": {"name": "write_file", "arguments": {"path": "scratch/second.txt", "content": "two"}}}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 50,
+                generated_tokens: 20,
+            },
+            GenerationResult {
+                text: r#"{"action": "final_answer", "payload": "First write was rejected; I created scratch/second.txt."}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 60,
+                generated_tokens: 18,
+            },
+        ];
+
+        let (handle, _worker) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let mut agent = LocalSparkAgent::new(handle);
+        let cfg = evr_engine::EvrUniversalConfig::default();
+        agent.set_telemetry_config(cfg, canon_ws.clone());
+        agent.register_tool(Box::new(ScopedWriteFile::new(sandbox)));
+        agent.push_test_approval(line_editor::ApprovalDecision::Rejected);
+        agent.push_test_approval(line_editor::ApprovalDecision::Approved);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut session = agent.start("Write two files", cancel).await?;
+        let outcome = session.run_until_yield(5).await?;
+
+        match outcome {
+            AgentOutcome::Success(ans) => {
+                assert!(!ans.contains("Unverified action claim:"));
+                assert!(ans.contains("scratch/second.txt"));
+            }
+            other => panic!("expected Success, got {other:?}"),
+        }
+        assert!(!canon_ws.join("scratch/first.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(canon_ws.join("scratch/second.txt"))?,
+            "two"
+        );
+        let recs = session.mutation_records();
+        assert_eq!(recs.len(), 2);
+        assert!(recs[0].denied && !recs[0].completed);
+        assert!(recs[1].completed && !recs[1].denied);
+        assert_eq!(recs[1].target_path.as_deref(), Some("scratch/second.txt"));
         Ok(())
     }
 }

@@ -11,6 +11,7 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 
@@ -103,6 +104,7 @@ pub struct CustomToolRunOutcome {
     pub success: bool,
     pub exit_code: Option<i32>,
     pub timed_out: bool,
+    pub cancelled: bool,
     pub truncated: bool,
     pub duration_ms: u64,
     pub stdout: String,
@@ -584,11 +586,30 @@ impl CustomToolsRegistry {
         workspace: &Path,
         explicitly_approved: bool,
     ) -> Result<CustomToolRunOutcome> {
+        self.run_tool_cancellable(name, args_json, workspace, explicitly_approved, None)
+            .await
+    }
+
+    pub async fn run_tool_cancellable(
+        &self,
+        name: &str,
+        args_json: &str,
+        workspace: &Path,
+        explicitly_approved: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<CustomToolRunOutcome> {
         let use_sandbox = std::env::var("SPARK_OS_SANDBOX")
             .map(|v| v != "0")
             .unwrap_or(true);
-        self.run_tool_with_sandbox(name, args_json, workspace, explicitly_approved, use_sandbox)
-            .await
+        self.run_tool_with_sandbox_cancellable(
+            name,
+            args_json,
+            workspace,
+            explicitly_approved,
+            use_sandbox,
+            cancel,
+        )
+        .await
     }
 
     pub async fn run_tool_with_sandbox(
@@ -598,6 +619,26 @@ impl CustomToolsRegistry {
         workspace: &Path,
         explicitly_approved: bool,
         use_sandbox: bool,
+    ) -> Result<CustomToolRunOutcome> {
+        self.run_tool_with_sandbox_cancellable(
+            name,
+            args_json,
+            workspace,
+            explicitly_approved,
+            use_sandbox,
+            None,
+        )
+        .await
+    }
+
+    pub async fn run_tool_with_sandbox_cancellable(
+        &self,
+        name: &str,
+        args_json: &str,
+        workspace: &Path,
+        explicitly_approved: bool,
+        use_sandbox: bool,
+        cancel: Option<&AtomicBool>,
     ) -> Result<CustomToolRunOutcome> {
         let valid = validate_tool_name(name)?;
         if !explicitly_approved {
@@ -765,12 +806,53 @@ impl CustomToolsRegistry {
             }
         });
 
-        let timeout = Duration::from_secs(manifest.timeout_secs);
-        let wait_res = tokio::time::timeout(timeout, child.wait()).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(manifest.timeout_secs);
+        enum WaitOutcome {
+            Exited(std::io::Result<std::process::ExitStatus>),
+            TimedOut,
+            Cancelled,
+        }
+        let wait_res = loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                break WaitOutcome::Cancelled;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break WaitOutcome::TimedOut;
+            }
+            let slice = (deadline - now).min(Duration::from_millis(25));
+            match tokio::time::timeout(slice, child.wait()).await {
+                Ok(status_res) => break WaitOutcome::Exited(status_res),
+                Err(_) => continue,
+            }
+        };
         let duration_ms = started.elapsed().as_millis() as u64;
 
         let outcome = match wait_res {
-            Err(_) => {
+            WaitOutcome::Cancelled => {
+                if pid > 0 {
+                    unsafe {
+                        libc::killpg(pid, libc::SIGKILL);
+                    }
+                }
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                out_task.abort();
+                err_task.abort();
+                CustomToolRunOutcome {
+                    tool_name: manifest.name.clone(),
+                    success: false,
+                    exit_code: None,
+                    timed_out: false,
+                    cancelled: true,
+                    truncated: false,
+                    duration_ms,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    failure_reason: Some("cancelled by operator".to_string()),
+                }
+            }
+            WaitOutcome::TimedOut => {
                 if pid > 0 {
                     unsafe {
                         libc::killpg(pid, libc::SIGKILL);
@@ -785,6 +867,7 @@ impl CustomToolsRegistry {
                     success: false,
                     exit_code: None,
                     timed_out: true,
+                    cancelled: false,
                     truncated: false,
                     duration_ms,
                     stdout: String::new(),
@@ -792,7 +875,7 @@ impl CustomToolsRegistry {
                     failure_reason: Some(format!("timed out after {}s", manifest.timeout_secs)),
                 }
             }
-            Ok(Err(e)) => {
+            WaitOutcome::Exited(Err(e)) => {
                 out_task.abort();
                 err_task.abort();
                 CustomToolRunOutcome {
@@ -800,6 +883,7 @@ impl CustomToolsRegistry {
                     success: false,
                     exit_code: None,
                     timed_out: false,
+                    cancelled: false,
                     truncated: false,
                     duration_ms,
                     stdout: String::new(),
@@ -807,7 +891,7 @@ impl CustomToolsRegistry {
                     failure_reason: Some(format!("wait error: {e}")),
                 }
             }
-            Ok(Ok(status)) => {
+            WaitOutcome::Exited(Ok(status)) => {
                 let (raw_out, out_trunc) = out_task.await.unwrap_or((Vec::new(), false));
                 let (raw_err, err_trunc) = err_task.await.unwrap_or((Vec::new(), false));
                 let stdout = redact_secrets(&String::from_utf8_lossy(&raw_out), None);
@@ -819,6 +903,7 @@ impl CustomToolsRegistry {
                     success,
                     exit_code: code,
                     timed_out: false,
+                    cancelled: false,
                     truncated: out_trunc || err_trunc,
                     duration_ms,
                     stdout,
@@ -838,6 +923,8 @@ impl CustomToolsRegistry {
             tool_name: manifest.name,
             status: if outcome.success {
                 "success"
+            } else if outcome.cancelled {
+                "cancelled"
             } else if outcome.timed_out {
                 "timeout"
             } else {
@@ -882,6 +969,31 @@ impl CustomToolsRegistry {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateCustomToolArgs {
+    name: String,
+    description: String,
+    #[serde(default)]
+    runtime: Option<String>,
+    entrypoint: String,
+    source: String,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+    #[serde(default)]
+    max_output_bytes: Option<u64>,
+    #[serde(default)]
+    allow_workspace_read: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunCustomToolArgs {
+    name: String,
+    #[serde(default)]
+    args: Option<Value>,
+}
+
 /// Approval-gated `LocalTool` allowing Spark to author a new custom tool under `/Users/tk/projects/spark-tools`.
 /// Creating a tool never auto-executes or auto-allowlists it.
 pub struct CreateCustomTool {
@@ -909,42 +1021,32 @@ impl LocalTool for CreateCustomTool {
     }
 
     async fn execute(&self, args: Value) -> Result<String> {
-        let name = args["name"]
-            .as_str()
-            .ok_or_else(|| anyhow!("Missing 'name' parameter"))?;
-        let description = args["description"]
-            .as_str()
-            .ok_or_else(|| anyhow!("Missing 'description' parameter"))?;
-        let runtime = args["runtime"].as_str().unwrap_or("python3");
-        let entrypoint = args["entrypoint"]
-            .as_str()
-            .ok_or_else(|| anyhow!("Missing 'entrypoint' parameter"))?;
-        let source = args["source"]
-            .as_str()
-            .ok_or_else(|| anyhow!("Missing 'source' parameter"))?;
-        let timeout_secs = args["timeout_secs"]
-            .as_u64()
+        let parsed: CreateCustomToolArgs =
+            serde_json::from_value(args).map_err(|e| anyhow!("Invalid create_tool args: {e}"))?;
+        let runtime = parsed.runtime.unwrap_or_else(|| "python3".to_string());
+        let timeout_secs = parsed
+            .timeout_secs
             .unwrap_or(DEFAULT_TOOL_TIMEOUT_SECS)
             .clamp(1, MAX_TOOL_TIMEOUT_SECS);
-        let max_output_bytes = args["max_output_bytes"]
-            .as_u64()
+        let max_output_bytes = parsed
+            .max_output_bytes
             .map(|v| v as usize)
             .unwrap_or(DEFAULT_MAX_OUTPUT_BYTES)
             .clamp(256, MAX_ALLOWED_OUTPUT_BYTES);
 
         let manifest = CustomToolManifest {
-            name: name.to_string(),
+            name: parsed.name,
             version: "0.1.0".to_string(),
-            description: description.to_string(),
-            runtime: runtime.to_string(),
-            entrypoint: entrypoint.to_string(),
+            description: parsed.description,
+            runtime,
+            entrypoint: parsed.entrypoint,
             timeout_secs,
             max_output_bytes,
-            allow_workspace_read: args["allow_workspace_read"].as_bool().unwrap_or(false),
+            allow_workspace_read: parsed.allow_workspace_read.unwrap_or(false),
             allowed_paths: Vec::new(),
         };
         let reg = CustomToolsRegistry::new(self.tools_root.clone());
-        let manifest_path = reg.create_tool(&manifest, source)?;
+        let manifest_path = reg.create_tool(&manifest, &parsed.source)?;
         Ok(json!({
             "status": "created_pending_allowlist",
             "manifest": manifest_path.display().to_string(),
@@ -967,6 +1069,36 @@ impl RunCustomTool {
     }
 }
 
+pub fn parse_run_custom_tool_args(args: Value) -> Result<(String, String)> {
+    let parsed: RunCustomToolArgs =
+        serde_json::from_value(args).map_err(|e| anyhow!("Invalid run_custom_tool args: {e}"))?;
+    let arg_str = match parsed.args {
+        Some(Value::String(s)) => s,
+        Some(other) if !other.is_null() => other.to_string(),
+        _ => String::new(),
+    };
+    Ok((parsed.name, arg_str))
+}
+
+pub fn format_custom_tool_outcome(out: CustomToolRunOutcome) -> Result<String> {
+    if out.success {
+        Ok(format!(
+            "Custom tool '{}' succeeded ({}ms):\n{}",
+            out.tool_name,
+            out.duration_ms,
+            out.stdout.trim()
+        ))
+    } else {
+        Err(anyhow!(
+            "Custom tool '{}' failed ({}):\n{}\n{}",
+            out.tool_name,
+            out.failure_reason.unwrap_or_else(|| "error".to_string()),
+            out.stderr.trim(),
+            out.stdout.trim()
+        ))
+    }
+}
+
 #[async_trait]
 impl LocalTool for RunCustomTool {
     fn name(&self) -> &'static str {
@@ -982,33 +1114,11 @@ impl LocalTool for RunCustomTool {
     }
 
     async fn execute(&self, args: Value) -> Result<String> {
-        let name = args["name"]
-            .as_str()
-            .ok_or_else(|| anyhow!("Missing 'name' parameter"))?;
-        let arg_str = match args.get("args") {
-            Some(Value::String(s)) => s.clone(),
-            Some(other) if !other.is_null() => other.to_string(),
-            _ => String::new(),
-        };
+        let (name, arg_str) = parse_run_custom_tool_args(args)?;
         let reg = CustomToolsRegistry::new(self.tools_root.clone());
         let ws = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let out = reg.run_tool(name, &arg_str, &ws, true).await?;
-        if out.success {
-            Ok(format!(
-                "Custom tool '{}' succeeded ({}ms):\n{}",
-                out.tool_name,
-                out.duration_ms,
-                out.stdout.trim()
-            ))
-        } else {
-            Err(anyhow!(
-                "Custom tool '{}' failed ({}):\n{}\n{}",
-                out.tool_name,
-                out.failure_reason.unwrap_or_else(|| "error".to_string()),
-                out.stderr.trim(),
-                out.stdout.trim()
-            ))
-        }
+        let out = reg.run_tool(&name, &arg_str, &ws, true).await?;
+        format_custom_tool_outcome(out)
     }
 }
 
@@ -1210,5 +1320,117 @@ mod tests {
         assert!(
             profile.contains(r#"(allow file-write* (subpath "/tmp/out") (literal "/dev/null"))"#)
         );
+    }
+
+    #[tokio::test]
+    async fn test_custom_tool_symlinked_allowlist_and_audit_log_fail_closed() -> Result<()> {
+        let tools_dir = tempfile::tempdir()?;
+        let outside_dir = tempfile::tempdir()?;
+        let ws_dir = tempfile::tempdir()?;
+        let reg = CustomToolsRegistry::new(tools_dir.path().to_path_buf());
+        reg.ensure_layout()?;
+
+        // 1. Symlinked allowlist.json must fail closed on load, allow, revoke, and run.
+        let fake_allow = outside_dir.path().join("fake_allowlist.json");
+        fs::write(&fake_allow, r#"{"pinned":{}}"#)?;
+        std::os::unix::fs::symlink(&fake_allow, reg.allowlist_path())?;
+        assert!(reg.load_allowlist().is_err());
+        assert!(reg.revoke_tool("echo_env").is_err());
+        assert!(reg
+            .run_tool("echo_env", "", ws_dir.path(), true)
+            .await
+            .is_err());
+
+        // Remove symlinked allowlist and create a normal tool.
+        fs::remove_file(reg.allowlist_path())?;
+        reg.create_tool(&sample_manifest(), "print('ok')\n")?;
+
+        // 2. Symlinked audit.jsonl must fail closed on try_record_audit.
+        let outside_audit = outside_dir.path().join("audit.jsonl");
+        fs::write(&outside_audit, "")?;
+        let _ = fs::remove_file(reg.audit_log_path());
+        std::os::unix::fs::symlink(&outside_audit, reg.audit_log_path())?;
+        assert!(reg
+            .try_record_audit(ToolAuditEvent {
+                timestamp: now_iso_utc(),
+                action: "run".into(),
+                tool_name: "echo_env".into(),
+                status: "blocked".into(),
+                exit_code: None,
+                duration_ms: None,
+                reason: Some("test".into()),
+            })
+            .is_err());
+
+        // 3. Unknown fields on create_tool and run_custom_tool must be rejected.
+        let creator = CreateCustomTool::new(tools_dir.path().to_path_buf());
+        assert!(creator
+            .execute(json!({
+                "name": "bad_tool",
+                "description": "desc",
+                "entrypoint": "bad.py",
+                "source": "print(1)",
+                "extra_field": true
+            }))
+            .await
+            .is_err());
+        let runner = RunCustomTool::new(tools_dir.path().to_path_buf());
+        assert!(runner
+            .execute(json!({
+                "name": "echo_env",
+                "unexpected": 123
+            }))
+            .await
+            .is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_custom_tool_cancellation_kills_process_group_promptly() -> Result<()> {
+        let tools_dir = tempfile::tempdir()?;
+        let ws_dir = tempfile::tempdir()?;
+        let reg = CustomToolsRegistry::new(tools_dir.path().to_path_buf());
+
+        let mut m = sample_manifest();
+        m.name = "cancel_tool".into();
+        m.entrypoint = "cancel_tool.py".into();
+        m.timeout_secs = 15;
+        reg.create_tool(
+            &m,
+            "import subprocess, time\nsubprocess.Popen(['sleep', '30'])\ntime.sleep(30)\n",
+        )?;
+        reg.allow_tool("cancel_tool")?;
+
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cancel_trigger.store(true, Ordering::SeqCst);
+        });
+
+        let started = Instant::now();
+        let out = reg
+            .run_tool_with_sandbox_cancellable(
+                "cancel_tool",
+                "",
+                ws_dir.path(),
+                true,
+                false,
+                Some(&cancel),
+            )
+            .await?;
+        assert!(!out.success);
+        assert!(out.cancelled);
+        assert!(!out.timed_out);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "process-group cancellation should return promptly, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(out.failure_reason.as_deref(), Some("cancelled by operator"));
+
+        let audit = fs::read_to_string(reg.audit_log_path())?;
+        assert!(audit.contains(r#""status":"cancelled""#));
+        Ok(())
     }
 }

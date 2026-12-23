@@ -799,6 +799,14 @@ fn percent_encode(input: &str) -> String {
     })
 }
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebSearchArgs {
+    query: String,
+    #[serde(default)]
+    num_results: Option<u64>,
+}
+
 #[async_trait]
 impl LocalTool for WebSearchTool {
     fn name(&self) -> &'static str {
@@ -811,12 +819,10 @@ impl LocalTool for WebSearchTool {
         false
     }
     async fn execute(&self, args: Value) -> Result<String> {
-        let query = args
-            .get("query")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("Missing 'query' parameter"))?;
-        let count = args.get("num_results").and_then(Value::as_u64).unwrap_or(5) as usize;
-        self.search(query, count)
+        let parsed: WebSearchArgs =
+            serde_json::from_value(args).map_err(|e| anyhow!("Invalid web_search args: {e}"))?;
+        let count = parsed.num_results.unwrap_or(5) as usize;
+        self.search(&parsed.query, count)
     }
 }
 

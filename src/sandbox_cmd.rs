@@ -3,12 +3,10 @@ use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncReadExt;
@@ -696,7 +694,9 @@ fn spawn_confined_command(
     // Explicitly isolate process group (setpgid) and sanitize inherited FDs (>= 3) before execve.
     unsafe {
         cmd.pre_exec(|| {
-            let _ = libc::setpgid(0, 0);
+            if libc::setpgid(0, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
             let max_fd = libc::sysconf(libc::_SC_OPEN_MAX);
             let upper = if max_fd > 3 && max_fd < 4096 {
                 max_fd as i32
@@ -719,6 +719,17 @@ pub async fn execute_confined_command(
     workspace_root: &Path,
     timeout_secs: u64,
     use_os_sandbox: bool,
+) -> Result<CommandExecutionMeta> {
+    execute_confined_command_cancellable(argv, workspace_root, timeout_secs, use_os_sandbox, None)
+        .await
+}
+
+pub async fn execute_confined_command_cancellable(
+    argv: &[String],
+    workspace_root: &Path,
+    timeout_secs: u64,
+    use_os_sandbox: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<CommandExecutionMeta> {
     let policy = authorize_command(argv, workspace_root);
     if !policy.allowed {
@@ -743,10 +754,37 @@ pub async fn execute_confined_command(
     let out_task = tokio::spawn(drain_stream(stdout_pipe, MAX_OUTPUT_BYTES));
     let err_task = tokio::spawn(drain_stream(stderr_pipe, MAX_OUTPUT_BYTES));
 
-    let wait_res = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await;
+    enum WaitOutcome {
+        Exited(std::io::Result<std::process::ExitStatus>),
+        TimedOut,
+        Cancelled,
+    }
 
-    let (exit_code, signal, termination_reason, timed_out) = match wait_res {
-        Ok(Ok(status)) => {
+    let wait_outcome = {
+        let cancel_fut = async {
+            match cancel {
+                Some(flag) => {
+                    while !flag.load(Ordering::Relaxed) {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = cancel_fut => WaitOutcome::Cancelled,
+            res = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()) => {
+                match res {
+                    Ok(status_res) => WaitOutcome::Exited(status_res),
+                    Err(_) => WaitOutcome::TimedOut,
+                }
+            }
+        }
+    };
+
+    let (exit_code, signal, termination_reason, timed_out) = match wait_outcome {
+        WaitOutcome::Exited(Ok(status)) => {
             if let Some(code) = status.code() {
                 (Some(code), None, "exit".to_string(), false)
             } else if let Some(sig) = status.signal() {
@@ -755,9 +793,10 @@ pub async fn execute_confined_command(
                 (None, None, "signal".to_string(), false)
             }
         }
-        Ok(Err(e)) => return Err(anyhow!("wait error: {e}")),
-        Err(_) => {
-            // Kill the entire process group so grandchild processes cannot survive timeout or hold pipes open.
+        WaitOutcome::Exited(Err(e)) => return Err(anyhow!("wait error: {e}")),
+        WaitOutcome::TimedOut | WaitOutcome::Cancelled => {
+            let is_timeout = matches!(wait_outcome, WaitOutcome::TimedOut);
+            // Kill the entire process group so grandchild processes cannot survive timeout/cancellation or hold pipes open.
             if let Some(pid) = child.id() {
                 unsafe {
                     let _ = libc::killpg(pid as libc::pid_t, libc::SIGKILL);
@@ -765,7 +804,12 @@ pub async fn execute_confined_command(
             }
             let _ = child.kill().await;
             let _ = child.wait().await;
-            (None, Some(libc::SIGKILL), "timeout".to_string(), true)
+            (
+                None,
+                Some(libc::SIGKILL),
+                if is_timeout { "timeout" } else { "cancelled" }.to_string(),
+                is_timeout,
+            )
         }
     };
 
@@ -902,14 +946,14 @@ struct EditFileArgs {
 
 pub struct ScopedEditFile {
     sandbox: Arc<PathSandbox>,
-    workspace_root: PathBuf,
+    _workspace_root: PathBuf,
 }
 
 impl ScopedEditFile {
     pub fn new(sandbox: Arc<PathSandbox>, workspace_root: PathBuf) -> Self {
         Self {
             sandbox,
-            workspace_root,
+            _workspace_root: workspace_root,
         }
     }
 }
@@ -960,27 +1004,8 @@ impl LocalTool for ScopedEditFile {
             ));
         }
         let updated = content.replacen(&parsed.old_string, &parsed.new_string, 1);
-        let target = self.workspace_root.join(&parsed.path).canonicalize()?;
-        if !target.starts_with(&self.workspace_root) {
-            return Err(anyhow!("Sandbox escape blocked"));
-        }
-        let parent = target.parent().ok_or_else(|| anyhow!("missing parent"))?;
-        let tmp_name = format!(
-            ".spark_edit_{}_{}.tmp",
-            std::process::id(),
-            TRACE_COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
-        let tmp_path = parent.join(tmp_name);
-        {
-            let mut tmp_file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(&tmp_path)?;
-            tmp_file.write_all(updated.as_bytes())?;
-            tmp_file.sync_all()?;
-        }
-        std::fs::rename(&tmp_path, &target)?;
+        self.sandbox
+            .write_atomic(&parsed.path, updated.as_bytes())?;
         Ok(format!(
             "Atomically patched '{}' ({} bytes, sha256={})",
             parsed.path,
@@ -988,6 +1013,52 @@ impl LocalTool for ScopedEditFile {
             &sha256_hex(updated.as_bytes())[..16]
         ))
     }
+}
+
+/// Resolves a workspace-relative path while rejecting absolute paths, `..` traversal, NUL bytes,
+/// and any symlink component along the path.
+fn resolve_confined_no_symlink(workspace_root: &Path, rel: &str) -> Result<PathBuf> {
+    if rel.contains('\0') || Path::new(rel).is_absolute() || rel.starts_with('/') {
+        return Err(anyhow!("Absolute or invalid paths are prohibited: {rel}"));
+    }
+    let mut cur = workspace_root.to_path_buf();
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                cur.push(seg);
+                let meta = std::fs::symlink_metadata(&cur)
+                    .with_context(|| format!("Path not found: {rel}"))?;
+                if meta.file_type().is_symlink() {
+                    return Err(anyhow!("Symlink component rejected: {rel}"));
+                }
+            }
+            Component::ParentDir => {
+                return Err(anyhow!(
+                    "Parent directory traversal ('..') is prohibited: {rel}"
+                ));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(anyhow!("Absolute paths are prohibited: {rel}"));
+            }
+        }
+    }
+    let canon = cur.canonicalize()?;
+    if !canon.starts_with(workspace_root) {
+        return Err(anyhow!("Sandbox escape attempt detected"));
+    }
+    Ok(canon)
+}
+
+fn cap_tool_output(text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n... [truncated at {} bytes]", &text[..end], max_bytes)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1023,13 +1094,10 @@ impl LocalTool for ScopedListDir {
         let parsed: ListDirArgs =
             serde_json::from_value(args).map_err(|e| anyhow!("Invalid list_dir args: {e}"))?;
         let rel = parsed.path.unwrap_or_else(|| ".".to_string());
-        if Path::new(&rel).is_absolute() {
-            return Err(anyhow!("Absolute paths are prohibited: {rel}"));
+        if is_read_denied(&rel) {
+            return Err(anyhow!("Access denied to sensitive path: {rel}"));
         }
-        let target = self.workspace_root.join(&rel).canonicalize()?;
-        if !target.starts_with(&self.workspace_root) {
-            return Err(anyhow!("Sandbox escape attempt detected"));
-        }
+        let target = resolve_confined_no_symlink(&self.workspace_root, &rel)?;
         let mut entries = Vec::new();
         for entry in std::fs::read_dir(&target)? {
             let entry = entry?;
@@ -1037,11 +1105,15 @@ impl LocalTool for ScopedListDir {
             if is_read_denied(&name) {
                 continue;
             }
-            let suffix = if entry.file_type()?.is_dir() { "/" } else { "" };
+            let ft = entry.file_type()?;
+            if ft.is_symlink() {
+                continue;
+            }
+            let suffix = if ft.is_dir() { "/" } else { "" };
             entries.push(format!("{name}{suffix}"));
         }
         entries.sort();
-        Ok(entries.join("\n"))
+        Ok(cap_tool_output(entries.join("\n"), MAX_OUTPUT_BYTES))
     }
 }
 
@@ -1079,13 +1151,10 @@ impl LocalTool for ScopedGrep {
         let parsed: GrepArgs =
             serde_json::from_value(args).map_err(|e| anyhow!("Invalid grep args: {e}"))?;
         let rel = parsed.path.unwrap_or_else(|| ".".to_string());
-        if Path::new(&rel).is_absolute() {
-            return Err(anyhow!("Absolute paths are prohibited: {rel}"));
+        if is_read_denied(&rel) {
+            return Err(anyhow!("Access denied to sensitive path: {rel}"));
         }
-        let target = self.workspace_root.join(&rel).canonicalize()?;
-        if !target.starts_with(&self.workspace_root) {
-            return Err(anyhow!("Sandbox escape attempt detected"));
-        }
+        let target = resolve_confined_no_symlink(&self.workspace_root, &rel)?;
         let mut matches = Vec::new();
         collect_grep(
             &self.workspace_root,
@@ -1097,7 +1166,7 @@ impl LocalTool for ScopedGrep {
         if matches.is_empty() {
             Ok("No matches found.".to_string())
         } else {
-            Ok(matches.join("\n"))
+            Ok(cap_tool_output(matches.join("\n"), MAX_OUTPUT_BYTES))
         }
     }
 }

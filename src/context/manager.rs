@@ -450,25 +450,7 @@ impl ContextManager {
             + current_request_tokens
             + 64;
 
-        // Fail closed rather than overflowing the model request!
-        enforce_budget_invariant(&self.budget, total_input_tokens)?;
-
-        let breakdown = TokenBreakdown {
-            system_tokens,
-            policy_tokens,
-            project_memory_tokens,
-            task_summary_tokens,
-            retrieved_tokens,
-            recent_conversation_tokens,
-            current_request_tokens,
-            reserved_output_tokens: self.budget.reserved_output_tokens,
-            total_input_tokens,
-            safe_context_budget: self.budget.safe_context_budget,
-        };
-        self.last_breakdown = Some(breakdown.clone());
-        self.last_band = band;
-
-        Ok(AssembledContext {
+        let mut assembled = AssembledContext {
             system,
             policy,
             project_memory,
@@ -477,10 +459,56 @@ impl ContextManager {
             recent_messages: self.recent_turns.clone(),
             current_request: current_request.to_string(),
             estimated_tokens: total_input_tokens,
-            breakdown,
+            breakdown: TokenBreakdown {
+                system_tokens,
+                policy_tokens,
+                project_memory_tokens,
+                task_summary_tokens,
+                retrieved_tokens,
+                recent_conversation_tokens,
+                current_request_tokens,
+                reserved_output_tokens: self.budget.reserved_output_tokens,
+                total_input_tokens,
+                safe_context_budget: self.budget.safe_context_budget,
+            },
             band,
             compacted_this_turn,
-        })
+        };
+
+        // Exact serialized prompt budget verification against rendered static + turn text.
+        let measure_serialized = |ctx: &AssembledContext| -> usize {
+            let static_str = super::prompt::render_static_system_prompt(
+                &ctx.system,
+                &ctx.policy,
+                &ctx.project_memory,
+            );
+            let turn_str = super::prompt::render_turn_prompt(ctx);
+            estimate_tokens(&static_str) + estimate_tokens(&turn_str)
+        };
+        let mut serialized_tokens = measure_serialized(&assembled);
+        while serialized_tokens > max_in && !assembled.retrieved_evidence.is_empty() {
+            assembled.retrieved_evidence.pop();
+            serialized_tokens = measure_serialized(&assembled);
+        }
+        while serialized_tokens > max_in && !assembled.recent_messages.is_empty() {
+            assembled.recent_messages.remove(0);
+            serialized_tokens = measure_serialized(&assembled);
+        }
+        let final_total = total_input_tokens.max(serialized_tokens);
+        // Fail closed rather than overflowing the model request!
+        enforce_budget_invariant(&self.budget, final_total)?;
+
+        assembled.estimated_tokens = final_total;
+        assembled.breakdown.retrieved_tokens =
+            estimate_tokens(&format_retrieved_section(&assembled.retrieved_evidence));
+        assembled.breakdown.recent_conversation_tokens =
+            estimate_tokens(&format_recent_conversation(&assembled.recent_messages));
+        assembled.breakdown.total_input_tokens = final_total;
+
+        self.last_breakdown = Some(assembled.breakdown.clone());
+        self.last_band = band;
+
+        Ok(assembled)
     }
 
     pub fn describe(&self) -> String {

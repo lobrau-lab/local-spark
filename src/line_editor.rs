@@ -904,24 +904,164 @@ pub fn read_line_interactive(prompt: &str, history: &InputHistory) -> Result<Rea
     read_line_with_viewport(prompt, vis_cols, || None, history, |_| {})
 }
 
-/// Reads a `[y/N]` confirmation line safely (compatible with fixed-footer UI, normal TTY, and non-TTY).
-pub fn read_confirmation_at(
+/// Structured result of an operator `[y/N]` confirmation prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    Approved,
+    Rejected,
+    Empty,
+    Interrupted,
+    Eof,
+    TimedOut,
+    Cancelled,
+    NonTtyRejected,
+}
+
+impl ApprovalDecision {
+    pub fn is_approved(self) -> bool {
+        matches!(self, ApprovalDecision::Approved)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ApprovalDecision::Approved => "approved",
+            ApprovalDecision::Rejected => "rejected",
+            ApprovalDecision::Empty => "empty_rejected",
+            ApprovalDecision::Interrupted => "interrupted",
+            ApprovalDecision::Eof => "eof",
+            ApprovalDecision::TimedOut => "timed_out",
+            ApprovalDecision::Cancelled => "cancelled",
+            ApprovalDecision::NonTtyRejected => "non_tty_rejected",
+        }
+    }
+}
+
+/// Strictly classifies a confirmation line outcome: ONLY `"y"` or `"Y"` is approved.
+/// Empty input, `"yes"`, `"n"`, `"N"`, EOF, and Ctrl-C are all rejected.
+pub fn parse_confirmation_outcome(outcome: ReadOutcome) -> ApprovalDecision {
+    match outcome {
+        ReadOutcome::Line(s) => match s.trim() {
+            "y" | "Y" => ApprovalDecision::Approved,
+            "" => ApprovalDecision::Empty,
+            _ => ApprovalDecision::Rejected,
+        },
+        ReadOutcome::Interrupted => ApprovalDecision::Interrupted,
+        ReadOutcome::Eof => ApprovalDecision::Eof,
+    }
+}
+
+/// Flushes stale unread terminal input on TTYs before displaying an approval prompt.
+pub fn flush_stdin_if_tty() {
+    unsafe {
+        if libc::isatty(libc::STDIN_FILENO) == 1 {
+            let _ = libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
+        }
+    }
+}
+
+/// Reads a `[y/N]` confirmation line safely with stale-input flushing, explicit cancellation,
+/// and timeout polling so the terminal is always restored and no orphaned raw-mode reader remains.
+pub fn read_confirmation_with_cancel(
     prompt: &str,
     mut input_row_fn: impl FnMut() -> Option<usize>,
-) -> Result<bool> {
+    cancel: Option<&AtomicBool>,
+    timeout: Option<std::time::Duration>,
+) -> Result<ApprovalDecision> {
+    let is_tty =
+        unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 };
+    if !is_tty {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Ok(ApprovalDecision::Cancelled);
+        }
+        print!("{prompt}");
+        io::stdout().flush()?;
+        let mut line = String::new();
+        let n = io::stdin().read_line(&mut line)?;
+        if n == 0 {
+            return Ok(ApprovalDecision::Eof);
+        }
+        return Ok(parse_confirmation_outcome(ReadOutcome::Line(
+            line.trim_end_matches(['\r', '\n']).to_string(),
+        )));
+    }
+
+    // Flush any stale buffered keypresses before showing the prompt.
+    flush_stdin_if_tty();
+
+    let raw_guard = RawModeGuard::enter()?;
+    let verase = raw_guard.verase_byte();
+    let vis_cols = visible_char_width(prompt);
+    let mut buf = LineBuffer::new();
+    let mut hist_idx: Option<usize> = None;
+    let mut saved_draft = String::new();
     let empty_hist = InputHistory {
         path: PathBuf::new(),
         entries: Vec::new(),
         max_entries: 0,
     };
-    let vis_cols = visible_char_width(prompt);
-    match read_line_with_viewport(prompt, vis_cols, &mut input_row_fn, &empty_hist, |_| {})? {
-        ReadOutcome::Line(s) => {
-            let t = s.trim();
-            Ok(t.eq_ignore_ascii_case("y") || t.eq_ignore_ascii_case("yes"))
+    let mut raw_stdin = RawStdinFd;
+    let deadline = timeout.map(|d| std::time::Instant::now() + d);
+
+    redraw_prompt_line(prompt, vis_cols, input_row_fn(), &buf)?;
+
+    let clear_prompt_line = |row: Option<usize>, interrupted: bool| {
+        let mut out = io::stdout().lock();
+        match (interrupted, row) {
+            (true, Some(r)) => {
+                let _ = write!(out, "\x1b[{r};1H\x1b[K");
+            }
+            (true, None) => {
+                let _ = write!(out, "^C\r\n");
+            }
+            (false, Some(r)) => {
+                let _ = write!(out, "\x1b[{r};1H\x1b[K");
+            }
+            (false, None) => {
+                let _ = write!(out, "\r\n");
+            }
         }
-        ReadOutcome::Interrupted | ReadOutcome::Eof => Ok(false),
+        let _ = out.flush();
+    };
+
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            clear_prompt_line(input_row_fn(), false);
+            return Ok(ApprovalDecision::Cancelled);
+        }
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            clear_prompt_line(input_row_fn(), false);
+            return Ok(ApprovalDecision::TimedOut);
+        }
+        if !poll_stdin_ready(50)? {
+            continue;
+        }
+        let Some(ev) = read_key_from_reader(&mut raw_stdin, verase)? else {
+            clear_prompt_line(input_row_fn(), false);
+            return Ok(ApprovalDecision::Eof);
+        };
+        if let Some(outcome) = apply_key_event(
+            ev,
+            &mut buf,
+            &mut hist_idx,
+            &mut saved_draft,
+            &empty_hist,
+            None,
+        ) {
+            let interrupted = matches!(outcome, ReadOutcome::Interrupted);
+            clear_prompt_line(input_row_fn(), interrupted);
+            return Ok(parse_confirmation_outcome(outcome));
+        }
+        redraw_prompt_line(prompt, vis_cols, input_row_fn(), &buf)?;
     }
+}
+
+/// Reads a `[y/N]` confirmation line safely (compatible with fixed-footer UI, normal TTY, and non-TTY).
+pub fn read_confirmation_at(
+    prompt: &str,
+    input_row_fn: impl FnMut() -> Option<usize>,
+) -> Result<bool> {
+    read_confirmation_with_cancel(prompt, input_row_fn, None, None)
+        .map(ApprovalDecision::is_approved)
 }
 
 pub fn read_confirmation(prompt: &str) -> Result<bool> {
@@ -1069,5 +1209,96 @@ mod tests {
     #[test]
     fn test_restore_terminal_state_does_not_panic() {
         restore_terminal_state();
+    }
+
+    #[test]
+    fn test_approval_decision_strict_y_only_and_byte_stream() -> Result<()> {
+        // Strict classification: ONLY "y" or "Y" approves.
+        assert_eq!(
+            parse_confirmation_outcome(ReadOutcome::Line("y".into())),
+            ApprovalDecision::Approved
+        );
+        assert_eq!(
+            parse_confirmation_outcome(ReadOutcome::Line(" Y ".into())),
+            ApprovalDecision::Approved
+        );
+        assert_eq!(
+            parse_confirmation_outcome(ReadOutcome::Line("yes".into())),
+            ApprovalDecision::Rejected
+        );
+        assert_eq!(
+            parse_confirmation_outcome(ReadOutcome::Line("YES".into())),
+            ApprovalDecision::Rejected
+        );
+        assert_eq!(
+            parse_confirmation_outcome(ReadOutcome::Line("n".into())),
+            ApprovalDecision::Rejected
+        );
+        assert_eq!(
+            parse_confirmation_outcome(ReadOutcome::Line("N".into())),
+            ApprovalDecision::Rejected
+        );
+        assert_eq!(
+            parse_confirmation_outcome(ReadOutcome::Line("".into())),
+            ApprovalDecision::Empty
+        );
+        assert_eq!(
+            parse_confirmation_outcome(ReadOutcome::Line("   ".into())),
+            ApprovalDecision::Empty
+        );
+        assert_eq!(
+            parse_confirmation_outcome(ReadOutcome::Interrupted),
+            ApprovalDecision::Interrupted
+        );
+        assert_eq!(
+            parse_confirmation_outcome(ReadOutcome::Eof),
+            ApprovalDecision::Eof
+        );
+
+        assert!(ApprovalDecision::Approved.is_approved());
+        for d in [
+            ApprovalDecision::Rejected,
+            ApprovalDecision::Empty,
+            ApprovalDecision::Interrupted,
+            ApprovalDecision::Eof,
+            ApprovalDecision::TimedOut,
+            ApprovalDecision::Cancelled,
+            ApprovalDecision::NonTtyRejected,
+        ] {
+            assert!(!d.is_approved(), "{d:?} must not approve");
+        }
+
+        // Byte-stream editing: backspace "n" and enter "y" approves; "yes\r", "\r", "\x03", "" reject.
+        let empty_hist = InputHistory {
+            path: PathBuf::new(),
+            entries: Vec::new(),
+            max_entries: 0,
+        };
+        let mut s_ok = Cursor::new(b"n\x7fy\r".to_vec());
+        assert_eq!(
+            parse_confirmation_outcome(drive_editor_from_reader(&mut s_ok, None, &empty_hist)?),
+            ApprovalDecision::Approved
+        );
+        let mut s_yes = Cursor::new(b"yes\r".to_vec());
+        assert_eq!(
+            parse_confirmation_outcome(drive_editor_from_reader(&mut s_yes, None, &empty_hist)?),
+            ApprovalDecision::Rejected
+        );
+        let mut s_empty = Cursor::new(b"\r".to_vec());
+        assert_eq!(
+            parse_confirmation_outcome(drive_editor_from_reader(&mut s_empty, None, &empty_hist)?),
+            ApprovalDecision::Empty
+        );
+        let mut s_ctrlc = Cursor::new(b"\x03".to_vec());
+        assert_eq!(
+            parse_confirmation_outcome(drive_editor_from_reader(&mut s_ctrlc, None, &empty_hist)?),
+            ApprovalDecision::Interrupted
+        );
+        let mut s_eof = Cursor::new(Vec::<u8>::new());
+        assert_eq!(
+            parse_confirmation_outcome(drive_editor_from_reader(&mut s_eof, None, &empty_hist)?),
+            ApprovalDecision::Eof
+        );
+        Ok(())
     }
 }
