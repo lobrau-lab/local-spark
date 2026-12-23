@@ -238,7 +238,10 @@ pub fn canonicalize_artifact_ref(workspace_root: &Path, rel: &str) -> String {
 // Command Authorization Policy (Direct execve, Subcommand & Arg Validation)
 // ============================================================================
 
-const ALLOWED_PROGRAMS: &[&str] = &["cargo", "go", "python3", "pytest", "git", "make", "rg"];
+const ALLOWED_PROGRAMS: &[&str] = &[
+    "cargo", "go", "python3", "pytest", "git", "make", "rg", "brew",
+];
+const ALLOWED_BREW_SUBCOMMANDS: &[&str] = &["list", "info", "leaves", "--version"];
 const ALLOWED_GIT_SUBCOMMANDS: &[&str] = &[
     "status",
     "diff",
@@ -471,6 +474,44 @@ pub fn authorize_command(argv: &[String], workspace_root: &Path) -> CommandPolic
             },
             artifact_refs: vec!["*".to_string()],
         },
+        "brew" => {
+            let Some(sub) = argv.get(1).map(|s| s.as_str()) else {
+                return CommandPolicyResult {
+                    allowed: false,
+                    reason: "brew requires an explicit read-only subcommand (list, info, leaves, --version)".to_string(),
+                    verifier_role: false,
+                    tool_class: "diagnostic_readonly",
+                    artifact_refs: vec![],
+                };
+            };
+            if !ALLOWED_BREW_SUBCOMMANDS.contains(&sub) {
+                return CommandPolicyResult {
+                    allowed: false,
+                    reason: format!("brew subcommand '{sub}' is not permitted"),
+                    verifier_role: false,
+                    tool_class: "diagnostic_readonly",
+                    artifact_refs: vec![],
+                };
+            }
+            for arg in &argv[2..] {
+                if matches!(arg.as_str(), "--eval-all" | "--fetch-head" | "--analytics") {
+                    return CommandPolicyResult {
+                        allowed: false,
+                        reason: format!("brew flag '{arg}' is blocked"),
+                        verifier_role: false,
+                        tool_class: "diagnostic_readonly",
+                        artifact_refs: vec![],
+                    };
+                }
+            }
+            CommandPolicyResult {
+                allowed: true,
+                reason: "ok".to_string(),
+                verifier_role: false,
+                tool_class: "diagnostic_readonly",
+                artifact_refs: vec![],
+            }
+        }
         _ => CommandPolicyResult {
             allowed: false,
             reason: "denied by default".to_string(),
@@ -685,6 +726,14 @@ fn spawn_confined_command(
     cmd.current_dir(workspace_root).env_clear();
     for (k, v) in confined_env_allowlist(job_tmpdir) {
         cmd.env(k, v);
+    }
+    if argv.first().map(|s| s.as_str()) == Some("brew") {
+        // Homebrew requires HOME to be set; point it strictly at the ephemeral job temp dir
+        // and disable auto-update/analytics so read-only queries stay offline and quiet.
+        cmd.env("HOME", job_tmpdir)
+            .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+            .env("HOMEBREW_NO_ENV_HINTS", "1")
+            .env("HOMEBREW_NO_ANALYTICS", "1");
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -914,7 +963,7 @@ impl LocalTool for ScopedRunCommand {
         "run_command"
     }
     fn description(&self) -> &'static str {
-        "Run an allowlisted command directly (no shell) inside workspace. Args: {\"argv\": [\"python3\", \"-m\", \"unittest\", \"-v\", \"test_file.py\"]}"
+        "Run an allowlisted command directly (no shell) inside workspace (e.g. git status, cargo test, python3 -m unittest, brew list). Args: {\"argv\": [\"python3\", \"-m\", \"unittest\", \"-v\", \"test_file.py\"]}"
     }
     fn requires_approval(&self) -> bool {
         true

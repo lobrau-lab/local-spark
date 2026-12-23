@@ -446,7 +446,7 @@ impl LocalTool for ScopedWriteFile {
         "write_file"
     }
     fn description(&self) -> &'static str {
-        "Write text to file in workspace. Args: {\"path\": \"relative/path.txt\", \"content\": \"...\"}"
+        "Write text to a file in workspace (automatically creates missing parent directories). Args: {\"path\": \"relative/dir/file.txt\", \"content\": \"...\"}"
     }
     fn requires_approval(&self) -> bool {
         true
@@ -3794,6 +3794,51 @@ mod tests {
             ws.path(),
         );
         assert!(ut_ok.allowed && ut_ok.verifier_role && ut_ok.tool_class == "verifier");
+        // Read-only brew subcommands are allowed; mutating/unsafe ones are blocked
+        let brew_list = sandbox_cmd::authorize_command(&["brew".into(), "list".into()], ws.path());
+        assert!(
+            brew_list.allowed
+                && !brew_list.verifier_role
+                && brew_list.tool_class == "diagnostic_readonly"
+        );
+        assert!(
+            sandbox_cmd::authorize_command(
+                &["brew".into(), "info".into(), "ripgrep".into()],
+                ws.path()
+            )
+            .allowed
+        );
+        assert!(
+            sandbox_cmd::authorize_command(&["brew".into(), "leaves".into()], ws.path()).allowed
+        );
+        assert!(
+            sandbox_cmd::authorize_command(&["brew".into(), "--version".into()], ws.path()).allowed
+        );
+        assert!(!sandbox_cmd::authorize_command(&["brew".into()], ws.path()).allowed);
+        assert!(
+            !sandbox_cmd::authorize_command(
+                &["brew".into(), "install".into(), "jq".into()],
+                ws.path()
+            )
+            .allowed
+        );
+        assert!(
+            !sandbox_cmd::authorize_command(
+                &["brew".into(), "uninstall".into(), "jq".into()],
+                ws.path()
+            )
+            .allowed
+        );
+        assert!(
+            !sandbox_cmd::authorize_command(&["brew".into(), "upgrade".into()], ws.path()).allowed
+        );
+        assert!(
+            !sandbox_cmd::authorize_command(
+                &["brew".into(), "info".into(), "--eval-all".into()],
+                ws.path()
+            )
+            .allowed
+        );
         Ok(())
     }
 
