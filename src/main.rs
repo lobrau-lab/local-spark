@@ -6,6 +6,7 @@ pub mod rule_core;
 pub mod sandbox_cmd;
 pub mod self_analyze;
 pub mod session_store;
+pub mod static_router;
 pub mod ui;
 pub mod vault_batch;
 pub mod web_search;
@@ -13,7 +14,7 @@ pub mod web_search;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -338,6 +339,83 @@ impl PathSandbox {
         Ok(())
     }
 
+    /// Moves/renames a regular workspace file strictly within the workspace via `renameat`.
+    /// Rejects symlinks, directories, non-regular files, and destinations that already exist as symlinks/dirs.
+    pub fn rename_atomic(&self, from_rel: &str, to_rel: &str) -> Result<()> {
+        let (src_parent, src_leaf) = self.open_parent_dir(from_rel)?;
+        let src_fd = src_parent
+            .as_ref()
+            .map(|f| f.as_raw_fd())
+            .unwrap_or_else(|| self.root_fd.as_raw_fd());
+        let mut src_st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                src_fd,
+                src_leaf.as_ptr(),
+                &mut src_st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            return Err(anyhow!("Source stat failed for '{from_rel}': {err}"));
+        }
+        let src_mode = src_st.st_mode & libc::S_IFMT;
+        if src_mode != libc::S_IFREG {
+            return Err(anyhow!(
+                "Refusing to move non-regular file or symlink: {from_rel}"
+            ));
+        }
+
+        let (dst_parent, dst_leaf) = self.open_parent_dir_impl(to_rel, true)?;
+        let dst_fd = dst_parent
+            .as_ref()
+            .map(|f| f.as_raw_fd())
+            .unwrap_or_else(|| self.root_fd.as_raw_fd());
+        let mut dst_st: libc::stat = unsafe { std::mem::zeroed() };
+        let dst_rc = unsafe {
+            libc::fstatat(
+                dst_fd,
+                dst_leaf.as_ptr(),
+                &mut dst_st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if dst_rc == 0 {
+            let dst_mode = dst_st.st_mode & libc::S_IFMT;
+            if dst_mode != libc::S_IFREG {
+                return Err(anyhow!(
+                    "Refusing to overwrite non-regular destination or symlink: {to_rel}"
+                ));
+            }
+        }
+
+        let ren_rc = unsafe {
+            libc::renameat(src_fd, src_leaf.as_ptr(), dst_fd, dst_leaf.as_ptr())
+        };
+        if ren_rc < 0 {
+            let err = io::Error::last_os_error();
+            return Err(anyhow!("Atomic rename failed '{from_rel}' -> '{to_rel}': {err}"));
+        }
+        Ok(())
+    }
+
+    /// Soft-deletes a regular workspace file by moving it into `.spark/trash/<unix_ms>_<name>`.
+    /// Never unlinks directly and rejects symlinks/directories.
+    pub fn soft_delete_to_trash(&self, rel: &str) -> Result<String> {
+        let base = Path::new(rel)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| anyhow!("Invalid file name in '{rel}'"))?;
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let trash_rel = format!(".spark/trash/{ts}_{base}");
+        self.rename_atomic(rel, &trash_rel)?;
+        Ok(trash_rel)
+    }
+
     pub fn workspace_root(&self) -> &Path {
         &self.workspace_root
     }
@@ -471,6 +549,83 @@ impl LocalTool for ScopedWriteFile {
             .write_atomic(&parsed.path, parsed.content.as_bytes())?;
 
         Ok("File write committed successfully.".to_string())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MoveFileArgs {
+    from: String,
+    to: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteFileArgs {
+    path: String,
+}
+
+pub struct ScopedMoveFile {
+    sandbox: Arc<PathSandbox>,
+}
+
+impl ScopedMoveFile {
+    pub fn new(sandbox: Arc<PathSandbox>) -> Self {
+        Self { sandbox }
+    }
+}
+
+#[async_trait]
+impl LocalTool for ScopedMoveFile {
+    fn name(&self) -> &'static str {
+        "move_file"
+    }
+    fn description(&self) -> &'static str {
+        "Move or rename a regular file within the workspace. Args: {\"from\": \"old/path\", \"to\": \"new/path\"}"
+    }
+    fn requires_approval(&self) -> bool {
+        true
+    }
+    async fn execute(&self, args: serde_json::Value) -> Result<String> {
+        let parsed: MoveFileArgs =
+            serde_json::from_value(args).map_err(|e| anyhow!("Invalid move_file args: {e}"))?;
+        if sandbox_cmd::is_read_denied(&parsed.from) || sandbox_cmd::is_read_denied(&parsed.to) {
+            return Err(anyhow!("Access denied to sensitive path in move_file"));
+        }
+        self.sandbox.rename_atomic(&parsed.from, &parsed.to)?;
+        Ok(format!("Moved '{}' -> '{}'.", parsed.from, parsed.to))
+    }
+}
+
+pub struct ScopedDeleteFile {
+    sandbox: Arc<PathSandbox>,
+}
+
+impl ScopedDeleteFile {
+    pub fn new(sandbox: Arc<PathSandbox>) -> Self {
+        Self { sandbox }
+    }
+}
+
+#[async_trait]
+impl LocalTool for ScopedDeleteFile {
+    fn name(&self) -> &'static str {
+        "delete_file"
+    }
+    fn description(&self) -> &'static str {
+        "Soft-delete a regular file inside the workspace by moving it to .spark/trash/. Args: {\"path\": \"relative/file\"}"
+    }
+    fn requires_approval(&self) -> bool {
+        true
+    }
+    async fn execute(&self, args: serde_json::Value) -> Result<String> {
+        let parsed: DeleteFileArgs =
+            serde_json::from_value(args).map_err(|e| anyhow!("Invalid delete_file args: {e}"))?;
+        if sandbox_cmd::is_read_denied(&parsed.path) {
+            return Err(anyhow!("Access denied to sensitive path: {}", parsed.path));
+        }
+        let trashed = self.sandbox.soft_delete_to_trash(&parsed.path)?;
+        Ok(format!("Soft-deleted '{}' -> '{}'.", parsed.path, trashed))
     }
 }
 
@@ -841,6 +996,8 @@ pub struct LocalSparkAgent {
     inference: InferenceHandle,
     tools: BTreeMap<String, Box<dyn LocalTool>>,
     rule_core: rule_core::RuleCore,
+    static_router: std::sync::Mutex<static_router::StaticDecisionRouter>,
+    skill_registry: static_router::SkillRegistry,
     template: ChatTemplate,
     sampling: SamplingConfig,
     system_prompt: String,
@@ -889,6 +1046,8 @@ impl LocalSparkAgent {
             inference,
             tools: BTreeMap::new(),
             rule_core: rule_core::RuleCore::with_default_policy(),
+            static_router: std::sync::Mutex::new(static_router::StaticDecisionRouter::new()),
+            skill_registry: static_router::SkillRegistry::new(),
             template: ChatTemplate::default(),
             sampling: SamplingConfig::default(),
             system_prompt: String::new(),
@@ -934,6 +1093,10 @@ impl LocalSparkAgent {
         workspace_root: PathBuf,
     ) {
         self.rule_core.attach_workspace(&workspace_root);
+        if let Ok(mut router) = self.static_router.lock() {
+            let _ = router.attach_workspace(&workspace_root);
+        }
+        let _ = self.skill_registry.attach_workspace(&workspace_root);
         let budget = context::ContextBudget::for_context_window(cfg.n_ctx, cfg.max_tokens);
         let mgr = context::ContextManager::new(
             workspace_root.clone(),
@@ -1013,6 +1176,12 @@ impl LocalSparkAgent {
             "transport": "evr-universal-http",
             "built_in_tools": builtins,
             "custom_tools": custom,
+            "static_router": self
+                .static_router
+                .lock()
+                .ok()
+                .map(|r| r.telemetry()),
+            "skills_count": self.skill_registry.list().len(),
             "capabilities": {
                 "obsidian-vault-readonly": {
                     "tool": "obsidian_vault_readonly",
@@ -1072,13 +1241,15 @@ impl LocalSparkAgent {
         // Keep system prompt + tool manifest byte-identical at prefix for warm KV cache hits.
         self.system_prompt = format!(
             "You are Local Spark, a private on-device agent.\n\
+            {core_rules}\n\
             Available Tools:\n{tool_manifest}\n\
             Custom Tool Catalog (use run_custom_tool only for allowlisted tools; create_tool never auto-approves):\n{custom_catalog}{l0_mem}\n\
             Truthfulness Rule: Never claim that you searched the web or cite live web results unless web_search ran and succeeded in this turn; if web_search fails or is unavailable, state 'Search unavailable' without fabricating citations.\n\
             Output strictly a single JSON object matching one of these shapes:\n\
             {{\"action\": \"call_tool\", \"payload\": {{\"name\": \"<name>\", \"arguments\": {{...}}}}}}\n\
             {{\"action\": \"ask_user\", \"payload\": \"<question>\"}}\n\
-            {{\"action\": \"final_answer\", \"payload\": \"<response>\"}}"
+            {{\"action\": \"final_answer\", \"payload\": \"<response>\"}}",
+            core_rules = static_router::COMPACT_INFERENCE_CORE_RULES,
         );
     }
 
@@ -1114,6 +1285,7 @@ impl LocalSparkAgent {
             mutation_records: Vec::new(),
             web_search_succeeded: false,
             verified_search_sources: Vec::new(),
+            seen_state_hashes: BTreeSet::new(),
         })
     }
 
@@ -1172,6 +1344,7 @@ impl LocalSparkAgent {
             mutation_records: Vec::new(),
             web_search_succeeded: false,
             verified_search_sources: Vec::new(),
+            seen_state_hashes: BTreeSet::new(),
         })
     }
 
@@ -1306,11 +1479,11 @@ impl LocalSparkAgent {
             // Live turns are already in EvrUniversalEngine's warm KV message buffer; avoid duplicating them.
             assembled.recent_messages.clear();
         }
-        Ok((
-            static_envelope,
-            context::render_turn_prompt(&assembled),
-            needs_reset,
-        ))
+        let mut rendered_turn = context::render_turn_prompt(&assembled);
+        if let Some(hints) = self.skill_registry.match_for_prompt(goal, 2) {
+            rendered_turn = format!("{hints}\n\n{rendered_turn}");
+        }
+        Ok((static_envelope, rendered_turn, needs_reset))
     }
 
     pub fn record_context_turn(
@@ -1338,12 +1511,18 @@ impl LocalSparkAgent {
     }
 
     fn user_turn(&self, goal: &str) -> String {
-        self.context_handler
+        let base = self
+            .context_handler
             .as_ref()
             .map(|handler| handler.build(goal))
             .filter(|capsule| !capsule.is_empty())
             .map(|capsule| format!("{capsule}\n\nUser request:\n{goal}"))
-            .unwrap_or_else(|| goal.to_string())
+            .unwrap_or_else(|| goal.to_string());
+        if let Some(hints) = self.skill_registry.match_for_prompt(goal, 2) {
+            format!("{hints}\n\n{base}")
+        } else {
+            base
+        }
     }
 
     pub fn context_summary(&self) -> String {
@@ -1401,6 +1580,7 @@ pub struct Session<'a> {
     mutation_records: Vec<MutationRecord>,
     web_search_succeeded: bool,
     verified_search_sources: Vec<(String, String)>,
+    seen_state_hashes: BTreeSet<String>,
 }
 
 impl<'a> Session<'a> {
@@ -1434,10 +1614,37 @@ impl<'a> Session<'a> {
         &self.mutation_records
     }
 
+    fn set_tool_observation(&mut self, tool_call_id: &str, tool_name: &str, observation: &str) {
+        let envelope = serde_json::json!({
+            "tool_call_id": tool_call_id,
+            "name": tool_name,
+            "content": format!("Observation: {observation}"),
+        });
+        self.next_user_delta = format!(
+            "{}{}",
+            self.agent
+                .template
+                .format_turn(self.agent.template.tool_role, &envelope.to_string()),
+            self.agent
+                .template
+                .open_turn(self.agent.template.assistant_role)
+        );
+    }
+
     pub async fn run_until_yield(&mut self, max_iterations: usize) -> Result<AgentOutcome> {
-        for _step in 1..=max_iterations {
+        let mut last_tool_sig: Option<String> = None;
+        let mut repeated_tool_count: usize = 0;
+        const MAX_REPEATED_TOOL_CALLS: usize = 3;
+        for step in 1..=max_iterations {
             if self.cancel.load(Ordering::Relaxed) {
                 return Ok(AgentOutcome::Cancelled);
+            }
+
+            let state_hash = sandbox_cmd::sha256_hex(self.next_user_delta.as_bytes());
+            if !self.seen_state_hashes.insert(state_hash.clone()) {
+                return Err(anyhow!(
+                    "Loop breaker triggered: repeated session state hash {state_hash}"
+                ));
             }
 
             let gen_result = self
@@ -1522,7 +1729,25 @@ impl<'a> Session<'a> {
                         return Ok(AgentOutcome::Cancelled);
                     }
 
+                    let call_sig = sandbox_cmd::sha256_hex(
+                        format!("{}:{}", tool_call.name, tool_call.arguments).as_bytes(),
+                    );
+                    if last_tool_sig.as_deref() == Some(call_sig.as_str()) {
+                        repeated_tool_count += 1;
+                    } else {
+                        last_tool_sig = Some(call_sig);
+                        repeated_tool_count = 1;
+                    }
+                    if repeated_tool_count >= MAX_REPEATED_TOOL_CALLS {
+                        return Err(anyhow!(
+                            "Loop breaker triggered: tool '{}' called {} times consecutively with identical arguments",
+                            tool_call.name,
+                            repeated_tool_count
+                        ));
+                    }
+
                     let t_start = std::time::Instant::now();
+                    let tool_call_id = format!("spark_call_{step}");
                     let ws_root = self.agent.workspace_root.clone().unwrap_or_else(|| {
                         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
                     });
@@ -1544,7 +1769,7 @@ impl<'a> Session<'a> {
                     let is_mutating_tool = tool_class == "mutating"
                         || matches!(
                             tool_call.name.as_str(),
-                            "write_file" | "edit_file" | "create_tool" | "run_custom_tool"
+                            "write_file" | "edit_file" | "move_file" | "delete_file" | "create_tool" | "run_custom_tool"
                         );
                     let mut mutation_rec = is_mutating_tool.then(|| MutationRecord {
                         tool: tool_call.name.clone(),
@@ -1625,24 +1850,12 @@ impl<'a> Session<'a> {
                             policy: "denied".to_string(),
                             result: pre_decision.reason.clone(),
                         });
-                        self.agent.emit_ui_block(&format!(
-                            "\n{}",
-                            ui::render_tool_denied(
-                                &tool_call.name,
-                                &tool_call.arguments,
-                                &pre_decision.reason
-                            )
+                        self.agent.emit_ui_block(&ui::render_tool_denied_compact(
+                            &tool_call.name,
+                            &tool_call.arguments,
+                            &pre_decision.reason,
                         ));
-                        self.next_user_delta = format!(
-                            "{}{}",
-                            self.agent.template.format_turn(
-                                self.agent.template.tool_role,
-                                &format!("Observation: {observation}")
-                            ),
-                            self.agent
-                                .template
-                                .open_turn(self.agent.template.assistant_role)
-                        );
+                        self.set_tool_observation(&tool_call_id, &tool_call.name, &observation);
                         continue;
                     }
 
@@ -1714,13 +1927,10 @@ impl<'a> Session<'a> {
                                         policy: "denied".to_string(),
                                         result: reason_label.clone(),
                                     });
-                                    self.agent.emit_ui_block(&format!(
-                                        "\n{}",
-                                        ui::render_tool_denied(
-                                            &tool_call.name,
-                                            &tool_call.arguments,
-                                            &reason_label
-                                        )
+                                    self.agent.emit_ui_block(&ui::render_tool_denied_compact(
+                                        &tool_call.name,
+                                        &tool_call.arguments,
+                                        &reason_label,
                                     ));
                                     format!(
                                         "Tool execution rejected by user ({}).",
@@ -1975,14 +2185,11 @@ impl<'a> Session<'a> {
                             policy: "allowed".to_string(),
                             result: summary.clone(),
                         });
-                        self.agent.emit_ui_block(&format!(
-                            "\n{}",
-                            ui::render_tool_execution(
-                                &tool_call.name,
-                                &tool_call.arguments,
-                                "allowed",
-                                &summary
-                            )
+                        self.agent.emit_ui_block(&ui::render_tool_step_compact(
+                            &tool_call.name,
+                            &tool_call.arguments,
+                            exec_ok == Some(true),
+                            &summary,
                         ));
                         if let Some(cfg) = &self.agent.evr_cfg {
                             let elapsed_ms = t_start.elapsed().as_secs_f64() * 1000.0;
@@ -2016,16 +2223,7 @@ impl<'a> Session<'a> {
                         }
                     }
 
-                    self.next_user_delta = format!(
-                        "{}{}",
-                        self.agent.template.format_turn(
-                            self.agent.template.tool_role,
-                            &format!("Observation: {observation}")
-                        ),
-                        self.agent
-                            .template
-                            .open_turn(self.agent.template.assistant_role)
-                    );
+                    self.set_tool_observation(&tool_call_id, &tool_call.name, &observation);
                 }
             }
         }
@@ -2403,6 +2601,8 @@ fn build_agent_for_config(
     agent.set_telemetry_config(evr_cfg.clone(), canon_ws.clone());
     agent.register_tool(Box::new(ScopedReadFile::new(sandbox.clone())));
     agent.register_tool(Box::new(ScopedWriteFile::new(sandbox.clone())));
+    agent.register_tool(Box::new(ScopedMoveFile::new(sandbox.clone())));
+    agent.register_tool(Box::new(ScopedDeleteFile::new(sandbox.clone())));
     agent.register_tool(Box::new(sandbox_cmd::ScopedEditFile::new(
         sandbox.clone(),
         canon_ws.clone(),
@@ -2477,7 +2677,8 @@ fn format_spark_help() -> String {
         "│  /context       token budget & FTS5  /memory        project/task mem   │",
         "│  /debug         toggle debug/trace   /clear         clear visible view │",
         "│  /cancel        cancel active job    /dock          Fixed/Compact/Hide │",
-        "│  /rules         RuleCore policy                                        │",
+        "│  /rules         RuleCore policy      /router        0-LLM if cascade   │",
+        "│  /skills        on-demand micro-skills                                 │",
         "│  /probe         prompt-free probe    /quit          close spark        │",
         "╰────────────────────────────────────────────────────────────────────────╯",
     ]
@@ -2486,14 +2687,16 @@ fn format_spark_help() -> String {
 
 fn format_spark_response(answer: &str, trace_id: &str, debug_mode: bool) -> String {
     let rendered = ui::render_final_answer(answer, trace_id, debug_mode);
-    let mut out = String::from(
-        "╭─ SPARK ────────────────────────────────────────────────────────────────╮\n",
-    );
-    for line in rendered.lines() {
-        out.push_str(&format!("│ {line}\n"));
+    if ui::no_color_enabled() {
+        format!("spark\n{rendered}")
+    } else {
+        let mut out = String::from("\x1b[38;5;242m╭─ spark\x1b[0m\n");
+        for line in rendered.lines() {
+            out.push_str(&format!("\x1b[38;5;240m│\x1b[0m {line}\n"));
+        }
+        out.push_str("\x1b[38;5;242m╰─\x1b[0m");
+        out
     }
-    out.push_str("╰────────────────────────────────────────────────────────────────────────╯");
-    out
 }
 
 async fn wait_for_sigint(sig: &mut Option<tokio::signal::unix::Signal>) {
@@ -3436,6 +3639,58 @@ async fn main() -> Result<()> {
                 ui::SparkCommand::Rules => {
                     ui_out(&format!("  [RuleCore] {}", agent.rule_core.summary()));
                 }
+                ui::SparkCommand::Router(args) => {
+                    let arg = args.trim();
+                    let Ok(mut router) = agent.static_router.lock() else {
+                        ui_out("  [router error] static router mutex poisoned");
+                        continue;
+                    };
+                    if arg.is_empty() || arg == "list" || arg == "stats" {
+                        ui_out(&router.format_summary());
+                    } else if let Some(test_q) = arg.strip_prefix("test ") {
+                        match router.evaluate(test_q) {
+                            Some(hit) => ui_out(&ui::render_static_router_reply(
+                                &hit.rule_id,
+                                hit.estimated_tokens_saved,
+                                &hit.response,
+                            )),
+                            None => ui_out("  [router] no static rule matched — would escalate to LLM."),
+                        }
+                    } else if let Some(id) = arg.strip_prefix("rm ") {
+                        match router.remove_rule(id.trim()) {
+                            Ok(true) => ui_out(&format!("  Removed static rule '{}'.", id.trim())),
+                            Ok(false) => ui_out(&format!("  Static rule '{}' not found.", id.trim())),
+                            Err(e) => ui_out(&format!("  [router error] {e}")),
+                        }
+                    } else if let Some(spec) = arg.strip_prefix("add ") {
+                        let parts: Vec<&str> = spec.split("=>").map(str::trim).collect();
+                        if parts.len() != 3 {
+                            ui_out("  Usage: /router add <id> => <pattern> => <response>");
+                        } else {
+                            let res = router.add_rule(
+                                parts[0].to_string(),
+                                static_router::MatchKind::Exact,
+                                vec![parts[1].to_string()],
+                                parts[2].to_string(),
+                                vec![],
+                                70,
+                            );
+                            match res {
+                                Ok(()) => ui_out(&format!(
+                                    "  Saved static rule '{}' to {}",
+                                    parts[0],
+                                    static_router::STATIC_RULES_REL_PATH
+                                )),
+                                Err(e) => ui_out(&format!("  [router error] {e}")),
+                            }
+                        }
+                    } else {
+                        ui_out("  Usage: /router [list | stats | test <prompt> | add <id> => <pattern> => <response> | rm <id>]");
+                    }
+                }
+                ui::SparkCommand::Skills(_) => {
+                    ui_out(&agent.skill_registry.format_summary());
+                }
                 ui::SparkCommand::Context => {
                     ui_out(&agent.context_detailed_status());
                 }
@@ -3524,6 +3779,34 @@ async fn main() -> Result<()> {
                 }
             }
             continue;
+        }
+
+        if let Ok(mut router) = agent.static_router.lock() {
+            if let Some(hit) = router.evaluate(trimmed) {
+                ui_event(&format!(
+                    "0-llm router hit: {} (~{}t saved)",
+                    hit.rule_id, hit.estimated_tokens_saved
+                ));
+                ui_out(&ui::render_static_router_reply(
+                    &hit.rule_id,
+                    hit.estimated_tokens_saved,
+                    &hit.response,
+                ));
+                let _ = session_store.append(session_store::SessionRecord {
+                    timestamp: session_store::now_iso_utc(),
+                    session_id: evr_cfg.session_id.clone(),
+                    job_id: None,
+                    role: "assistant".to_string(),
+                    content: hit.response,
+                    model: "static-router".to_string(),
+                    trace_id: evr_cfg.trace_id.clone(),
+                    finish_reason: Some(format!("static_rule:{}", hit.rule_id)),
+                    prompt_tokens: Some(0),
+                    completion_tokens: Some(0),
+                    tools: Vec::new(),
+                });
+                continue;
+            }
         }
 
         let (job_id, cancel) = match controller.try_begin_job() {
@@ -5369,6 +5652,82 @@ mod tests {
         assert!(recs[0].denied && !recs[0].completed);
         assert!(recs[1].completed && !recs[1].denied);
         assert_eq!(recs[1].target_path.as_deref(), Some("scratch/second.txt"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_move_file_and_soft_delete_confined_to_workspace() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon_ws = ws.path().canonicalize()?;
+        let sandbox = Arc::new(PathSandbox::new(&canon_ws)?);
+
+        // Write source file, move it, verify old gone and new present
+        sandbox.write_atomic("notes/a.txt", b"hello")?;
+        let mover = ScopedMoveFile::new(sandbox.clone());
+        mover
+            .execute(serde_json::json!({"from": "notes/a.txt", "to": "archive/b.txt"}))
+            .await?;
+        assert!(!canon_ws.join("notes/a.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(canon_ws.join("archive/b.txt"))?,
+            "hello"
+        );
+
+        // Soft-delete moves file into .spark/trash/
+        let deleter = ScopedDeleteFile::new(sandbox.clone());
+        let msg = deleter
+            .execute(serde_json::json!({"path": "archive/b.txt"}))
+            .await?;
+        assert!(msg.contains(".spark/trash/"));
+        assert!(!canon_ws.join("archive/b.txt").exists());
+
+        // Reject symlink and escape attempts
+        let outside = tempfile::tempdir()?;
+        let ext = outside.path().join("ext.txt");
+        std::fs::write(&ext, "keep")?;
+        std::os::unix::fs::symlink(&ext, canon_ws.join("sym.txt"))?;
+        assert!(deleter
+            .execute(serde_json::json!({"path": "sym.txt"}))
+            .await
+            .is_err());
+        assert!(mover
+            .execute(serde_json::json!({"from": "sym.txt", "to": "stolen.txt"}))
+            .await
+            .is_err());
+        assert!(deleter
+            .execute(serde_json::json!({"path": "../outside.txt"}))
+            .await
+            .is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_loop_breaker_aborts_repeated_identical_tool_call() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon_ws = ws.path().canonicalize()?;
+        let sandbox = Arc::new(PathSandbox::new(&canon_ws)?);
+
+        let repeated = GenerationResult {
+            text: r#"{"action": "call_tool", "payload": {"name": "read_file", "arguments": {"path": "missing.txt"}}}"#.into(),
+            stop_reason: StopReason::EndOfTurn,
+            prompt_tokens: 30,
+            generated_tokens: 18,
+        };
+        let scripted = vec![repeated.clone(), repeated.clone(), repeated];
+
+        let (handle, _worker) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let mut agent = LocalSparkAgent::new(handle);
+        let cfg = evr_engine::EvrUniversalConfig::default();
+        agent.set_telemetry_config(cfg, canon_ws);
+        agent.register_tool(Box::new(ScopedReadFile::new(sandbox)));
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut session = agent.start("Loop test", cancel).await?;
+        let err = session.run_until_yield(10).await.unwrap_err();
+        assert!(
+            err.to_string().contains("Loop breaker triggered"),
+            "unexpected error: {err}"
+        );
         Ok(())
     }
 }

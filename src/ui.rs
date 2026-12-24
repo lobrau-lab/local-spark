@@ -147,6 +147,8 @@ pub enum SparkCommand {
     Capabilities,
     VaultAnalyze(String),
     Memory(String),
+    Router(String),
+    Skills(String),
     // Preserved existing Spark commands
     Rules,
     Context,
@@ -203,6 +205,8 @@ pub fn parse_operator_command(input: &str) -> Option<SparkCommand> {
         "/capabilities" => Some(SparkCommand::Capabilities),
         "/vault-analyze" => Some(SparkCommand::VaultAnalyze(rest)),
         "/memory" => Some(SparkCommand::Memory(rest)),
+        "/router" => Some(SparkCommand::Router(rest)),
+        "/skills" => Some(SparkCommand::Skills(rest)),
         "/rules" => Some(SparkCommand::Rules),
         "/context" => Some(SparkCommand::Context),
         "/probe" => Some(SparkCommand::Probe),
@@ -508,6 +512,43 @@ pub fn render_tool_denied(tool_name: &str, args: &Value, reason: &str) -> String
     format!("Tool request denied\n  tool: {tool_name}\n  target: {target}\n  reason: {reason}")
 }
 
+/// Compact single-line tool execution chrome for tightened inference aesthetics.
+/// Respects `NO_COLOR` automatically.
+pub fn render_tool_step_compact(
+    tool_name: &str,
+    args: &Value,
+    ok: bool,
+    result_summary: &str,
+) -> String {
+    let target = summarize_tool_target(tool_name, args);
+    let glyph = if ok { "✓" } else { "✗" };
+    if no_color_enabled() {
+        format!("  [{glyph}] {tool_name} · {target} → {result_summary}")
+    } else {
+        let tone = if ok { "\x1b[38;5;71m" } else { "\x1b[38;5;167m" };
+        format!("  {tone}{glyph}\x1b[0m \x1b[38;5;244m{tool_name}\x1b[0m \x1b[38;5;250m{target}\x1b[0m \x1b[38;5;240m→ {result_summary}\x1b[0m")
+    }
+}
+
+/// Compact single-line denial notice for tightened inference aesthetics.
+pub fn render_tool_denied_compact(tool_name: &str, args: &Value, reason: &str) -> String {
+    let target = summarize_tool_target(tool_name, args);
+    if no_color_enabled() {
+        format!("  [denied] {tool_name} · {target} ({reason})")
+    } else {
+        format!("  \x1b[38;5;167m✗\x1b[0m \x1b[38;5;244m{tool_name}\x1b[0m \x1b[38;5;250m{target}\x1b[0m \x1b[38;5;240m· denied: {reason}\x1b[0m")
+    }
+}
+
+/// Renders a zero-LLM static router reply with subtle visual distinction.
+pub fn render_static_router_reply(rule_id: &str, tokens_saved: u64, response: &str) -> String {
+    if no_color_enabled() {
+        format!("spark [0-llm · {rule_id} · ~{tokens_saved}t saved]\n{response}")
+    } else {
+        format!("\x1b[38;5;242mspark [0-llm · {rule_id} · ~{tokens_saved}t saved]\x1b[0m\n{response}")
+    }
+}
+
 pub fn summarize_tool_result(tool_name: &str, ok: bool, output: &str) -> String {
     if !ok {
         let first = output.lines().next().unwrap_or("failed").trim();
@@ -523,7 +564,7 @@ pub fn summarize_tool_result(tool_name: &str, ok: bool, output: &str) -> String 
             let count = output.lines().filter(|l| !l.trim().is_empty()).count();
             format!("{count} matches")
         }
-        "write_file" | "edit_file" => "committed".to_string(),
+        "write_file" | "edit_file" | "move_file" | "delete_file" => "committed".to_string(),
         "run_command" => {
             let lines = output.lines().count();
             format!("completed ({lines} output lines)")
@@ -1495,6 +1536,14 @@ mod tests {
         assert_eq!(
             parse_operator_command("/vault-analyze status ."),
             Some(SparkCommand::VaultAnalyze("status .".into()))
+        );
+        assert_eq!(
+            parse_operator_command("/router list"),
+            Some(SparkCommand::Router("list".into()))
+        );
+        assert_eq!(
+            parse_operator_command("/skills"),
+            Some(SparkCommand::Skills(String::new()))
         );
 
         assert_eq!(DockMode::Fixed.next(), DockMode::Compact);

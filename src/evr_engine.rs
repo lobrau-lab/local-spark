@@ -197,6 +197,10 @@ struct ChatMessage {
     content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tool_calls: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -714,10 +718,30 @@ impl EvrUniversalEngine {
                         "system" | "user" | "assistant" | "tool" => role,
                         _ => "user",
                     };
+                    let mut message_content = content.to_string();
+                    let mut tool_call_id = None;
+                    let mut name = None;
+                    if mapped_role == "tool" {
+                        if let Ok(envelope) = serde_json::from_str::<Value>(content) {
+                            if let Some(value) = envelope.get("content").and_then(Value::as_str) {
+                                message_content = value.to_string();
+                            }
+                            tool_call_id = envelope
+                                .get("tool_call_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            name = envelope
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                        }
+                    }
                     self.messages.push(ChatMessage {
                         role: mapped_role.to_string(),
-                        content: Some(content.to_string()),
+                        content: Some(message_content),
                         tool_calls: None,
+                        tool_call_id,
+                        name,
                     });
                     parsed_any = true;
                 }
@@ -731,6 +755,8 @@ impl EvrUniversalEngine {
                 role: "user".to_string(),
                 content: Some(delta.trim().to_string()),
                 tool_calls: None,
+                tool_call_id: None,
+                name: None,
             });
         }
         self.enforce_history_bounds();
@@ -768,6 +794,14 @@ impl EvrUniversalEngine {
         self.messages
             .iter()
             .map(|m| (m.role.clone(), m.content.clone().unwrap_or_default()))
+            .collect()
+    }
+
+    /// Returns normalized messages, including tool-call metadata, for protocol inspection/tests.
+    pub fn history_messages_snapshot(&self) -> Vec<Value> {
+        self.messages
+            .iter()
+            .filter_map(|message| serde_json::to_value(message).ok())
             .collect()
     }
 }
@@ -1057,6 +1091,8 @@ impl InferenceEngine for EvrUniversalEngine {
                 role: "assistant".to_string(),
                 content: Some(content_text.clone()),
                 tool_calls: None,
+                tool_call_id: None,
+                name: None,
             });
             self.enforce_history_bounds();
         }

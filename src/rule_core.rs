@@ -107,7 +107,8 @@ impl ActionContext {
     ) -> Self {
         let now = unix_now_secs();
         let tool_class = match tool_call.name.as_str() {
-            "write_file" | "edit_file" | "create_tool" | "run_custom_tool" => "mutating",
+            "write_file" | "edit_file" | "move_file" | "delete_file" | "create_tool"
+            | "run_custom_tool" => "mutating",
             "run_command" => "verifier",
             "web_search" => "network_readonly",
             "read_file" | "list_dir" | "grep" | "obsidian_vault_readonly" => "diagnostic_readonly",
