@@ -977,6 +977,32 @@ impl LocalSparkAgent {
         for tool in self.tools.values() {
             tool_manifest.push_str(&format!("- {}: {}\n", tool.name(), tool.description()));
         }
+        let custom_catalog =
+            custom_tools::CustomToolsRegistry::new(custom_tools::resolve_tools_dir())
+                .list_manifests()
+                .map(|items| {
+                    if items.is_empty() {
+                        "(none discovered; Spark may create one with create_tool)\n".to_string()
+                    } else {
+                        items
+                            .into_iter()
+                            .map(|(manifest, allowed)| {
+                                format!(
+                                    "- {} [{} / {}]: {}\n",
+                                    manifest.name,
+                                    if allowed {
+                                        "allowlisted"
+                                    } else {
+                                        "pending-review"
+                                    },
+                                    manifest.runtime,
+                                    manifest.description
+                                )
+                            })
+                            .collect::<String>()
+                    }
+                })
+                .unwrap_or_else(|_| "(custom tool catalog unavailable; fail closed)\n".to_string());
         // When ContextManager is active, `.spark/project-memory.md` and `.spark/memory.md` are
         // loaded once into `assembled.project_memory`, counted in `project_memory_tokens`, and
         // rendered in `[PROJECT MEMORY]` via `render_static_system_prompt`.
@@ -993,7 +1019,8 @@ impl LocalSparkAgent {
         // Keep system prompt + tool manifest byte-identical at prefix for warm KV cache hits.
         self.system_prompt = format!(
             "You are Local Spark, a private on-device agent.\n\
-            Available Tools:\n{tool_manifest}{l0_mem}\n\
+            Available Tools:\n{tool_manifest}\n\
+            Custom Tool Catalog (use run_custom_tool only for allowlisted tools; create_tool never auto-approves):\n{custom_catalog}{l0_mem}\n\
             Truthfulness Rule: Never claim that you searched the web or cite live web results unless web_search ran and succeeded in this turn; if web_search fails or is unavailable, state 'Search unavailable' without fabricating citations.\n\
             Output strictly a single JSON object matching one of these shapes:\n\
             {{\"action\": \"call_tool\", \"payload\": {{\"name\": \"<name>\", \"arguments\": {{...}}}}}}\n\
