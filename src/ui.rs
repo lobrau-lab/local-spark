@@ -144,6 +144,8 @@ pub enum SparkCommand {
     Search(String),
     Analyze(String),
     Tools(String),
+    Capabilities,
+    VaultAnalyze(String),
     Memory(String),
     // Preserved existing Spark commands
     Rules,
@@ -198,6 +200,8 @@ pub fn parse_operator_command(input: &str) -> Option<SparkCommand> {
         "/search" => Some(SparkCommand::Search(rest)),
         "/analyze" | "/self-improve" => Some(SparkCommand::Analyze(rest)),
         "/tools" => Some(SparkCommand::Tools(rest)),
+        "/capabilities" => Some(SparkCommand::Capabilities),
+        "/vault-analyze" => Some(SparkCommand::VaultAnalyze(rest)),
         "/memory" => Some(SparkCommand::Memory(rest)),
         "/rules" => Some(SparkCommand::Rules),
         "/context" => Some(SparkCommand::Context),
@@ -1483,6 +1487,14 @@ mod tests {
         assert_eq!(
             parse_operator_command("/tools list"),
             Some(SparkCommand::Tools("list".into()))
+        );
+        assert_eq!(
+            parse_operator_command("/capabilities"),
+            Some(SparkCommand::Capabilities)
+        );
+        assert_eq!(
+            parse_operator_command("/vault-analyze status ."),
+            Some(SparkCommand::VaultAnalyze("status .".into()))
         );
 
         assert_eq!(DockMode::Fixed.next(), DockMode::Compact);

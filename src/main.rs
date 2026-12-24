@@ -7,6 +7,7 @@ pub mod sandbox_cmd;
 pub mod self_analyze;
 pub mod session_store;
 pub mod ui;
+pub mod vault_batch;
 pub mod web_search;
 
 use anyhow::{anyhow, Context, Result};
@@ -845,6 +846,7 @@ pub struct LocalSparkAgent {
     system_prompt: String,
     evr_cfg: Option<evr_engine::EvrUniversalConfig>,
     workspace_root: Option<PathBuf>,
+    obsidian_vault_root: Option<PathBuf>,
     conversation_started: AtomicBool,
     last_static_envelope: std::sync::Mutex<Option<String>>,
     context_handler: Option<context::ContextHandler>,
@@ -892,6 +894,7 @@ impl LocalSparkAgent {
             system_prompt: String::new(),
             evr_cfg: None,
             workspace_root: None,
+            obsidian_vault_root: None,
             conversation_started: AtomicBool::new(false),
             last_static_envelope: std::sync::Mutex::new(None),
             context_handler: None,
@@ -940,6 +943,8 @@ impl LocalSparkAgent {
         );
         self.evr_cfg = Some(cfg);
         self.workspace_root = Some(workspace_root);
+        self.obsidian_vault_root =
+            vault_batch::configured_capability_root(self.workspace_root.as_deref().unwrap());
         self.context_handler = self
             .workspace_root
             .clone()
@@ -970,6 +975,54 @@ impl LocalSparkAgent {
     pub fn register_tool(&mut self, tool: Box<dyn LocalTool>) {
         self.tools.insert(tool.name().to_string(), tool);
         self.rebuild_system_prompt();
+    }
+
+    /// Returns the read-only capability surface Spark exposes to operators and EVR.
+    /// This is descriptive only; execution still goes through RuleCore and LocalTool.
+    pub fn capability_manifest(&self) -> serde_json::Value {
+        let builtins: Vec<_> = self
+            .tools
+            .values()
+            .map(|tool| {
+                serde_json::json!({
+                    "name": tool.name(),
+                    "description": tool.description(),
+                    "requires_approval": tool.requires_approval(),
+                    "execution": "spark_local_tool"
+                })
+            })
+            .collect();
+        let custom = custom_tools::CustomToolsRegistry::new(custom_tools::resolve_tools_dir())
+            .list_manifests()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(manifest, allowed)| {
+                serde_json::json!({
+                    "name": manifest.name,
+                    "description": manifest.description,
+                    "runtime": manifest.runtime,
+                    "entrypoint": manifest.entrypoint,
+                    "status": if allowed { "allowlisted" } else { "pending-review" },
+                    "execution": "spark_custom_tool"
+                })
+            })
+            .collect::<Vec<_>>();
+        serde_json::json!({
+            "schema": "spark-capabilities-v1",
+            "agent": "local-spark",
+            "transport": "evr-universal-http",
+            "built_in_tools": builtins,
+            "custom_tools": custom,
+            "capabilities": {
+                "obsidian-vault-readonly": {
+                    "tool": "obsidian_vault_readonly",
+                    "configured": self.obsidian_vault_root.is_some(),
+                    "root": self.obsidian_vault_root.as_ref().map(|p| p.display().to_string()),
+                    "mutates_vault": false,
+                    "excluded_directories": [".obsidian", ".trash", ".git", ".spark"]
+                }
+            }
+        })
     }
 
     fn rebuild_system_prompt(&mut self) {
@@ -2361,6 +2414,10 @@ fn build_agent_for_config(
         use_os_sandbox,
     )));
     agent.register_tool(Box::new(web_search::WebSearchTool::new()));
+    agent.register_tool(Box::new(vault_batch::ObsidianVaultReadOnlyTool::new(
+        evr_cfg.clone(),
+        canon_ws.clone(),
+    )));
     let custom_dir = custom_tools::resolve_tools_dir();
     agent.register_tool(Box::new(custom_tools::CreateCustomTool::new(
         custom_dir.clone(),
@@ -2416,6 +2473,7 @@ fn format_spark_help() -> String {
         "│  /session load  restore session ID   /export        export md|jsonl    │",
         "│  /search <q>    deterministic search /search save   attach last search │",
         "│  /analyze       read-only proposals  /tools         custom tool studio │",
+        "│  /capabilities  capability manifest  /vault-analyze Obsidian read-only│",
         "│  /context       token budget & FTS5  /memory        project/task mem   │",
         "│  /debug         toggle debug/trace   /clear         clear visible view │",
         "│  /cancel        cancel active job    /dock          Fixed/Compact/Hide │",
@@ -3091,6 +3149,84 @@ async fn main() -> Result<()> {
                         Err(e) => ui_out(&format!("  [analyze error] {e}")),
                     }
                 }
+                ui::SparkCommand::VaultAnalyze(args) => {
+                    match vault_batch::parse_vault_analyze_args(&args) {
+                        Ok(vault_batch::VaultAnalyzeCommand::Status { vault_path }) => {
+                            match vault_batch::configured_capability_root(&canon_ws) {
+                                Some(root) => match vault_batch::validate_vault_root_in_capability(
+                                    &vault_path,
+                                    &root,
+                                    &canon_ws,
+                                ) {
+                                    Ok(vault) => {
+                                        let checkpoint = vault_batch::checkpoint_dir_for_vault(
+                                            &canon_ws, &vault,
+                                        );
+                                        match vault_batch::load_existing_manifest(&checkpoint) {
+                                            Ok(Some(manifest)) => ui_out(&format!(
+                                                "Vault job {} [{}]\n  vault: {}\n  notes: {}/{} completed ({} failed, {} pending, {} skipped)\n  checkpoint: {}",
+                                                manifest.job_id,
+                                                manifest.status.as_str().to_uppercase(),
+                                                manifest.vault_root,
+                                                manifest.completed_notes,
+                                                manifest.total_notes,
+                                                manifest.failed_notes,
+                                                manifest.pending_notes,
+                                                manifest.skipped_notes_count,
+                                                checkpoint.display()
+                                            )),
+                                            Ok(None) => ui_out(
+                                                "  No vault analysis checkpoint exists for that path.",
+                                            ),
+                                            Err(e) => ui_out(&format!("  [vault error] {e}")),
+                                        }
+                                    }
+                                    Err(e) => ui_out(&format!("  [vault error] {e}")),
+                                },
+                                None => ui_out(&format!(
+                                    "  [vault error] '{}' is unavailable; set {} first",
+                                    vault_batch::OBSIDIAN_CAPABILITY_NAME,
+                                    vault_batch::OBSIDIAN_CAPABILITY_ROOT_ENV
+                                )),
+                            }
+                        }
+                        Ok(vault_batch::VaultAnalyzeCommand::Run {
+                            vault_path,
+                            fresh,
+                            inventory_only,
+                            max_notes,
+                            max_bytes,
+                            ..
+                        }) => {
+                            let cfg = evr_cfg.clone();
+                            let workspace = canon_ws.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                vault_batch::run_vault_readonly(
+                                    &cfg,
+                                    &workspace,
+                                    &vault_path,
+                                    fresh,
+                                    inventory_only,
+                                    max_notes,
+                                    max_bytes,
+                                )
+                            })
+                            .await
+                            {
+                                Ok(Ok(report)) => ui_out(&report),
+                                Ok(Err(e)) => ui_out(&format!("  [vault error] {e}")),
+                                Err(e) => ui_out(&format!("  [vault worker error] {e}")),
+                            }
+                        }
+                        Err(e) => ui_out(&format!("  [vault error] {e}")),
+                    }
+                }
+                ui::SparkCommand::Capabilities => {
+                    ui_out(
+                        &serde_json::to_string_pretty(&agent.capability_manifest())
+                            .unwrap_or_else(|_| "{}".to_string()),
+                    );
+                }
                 ui::SparkCommand::Tools(args) => {
                     let parts: Vec<&str> = args.splitn(3, char::is_whitespace).collect();
                     let sub = parts.first().copied().unwrap_or("").trim();
@@ -3592,6 +3728,71 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static OBSIDIAN_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[tokio::test]
+    async fn test_evr_tool_call_executes_readonly_vault_and_reports_capability() -> Result<()> {
+        let _env_guard = OBSIDIAN_ENV_LOCK.lock().unwrap();
+        let ws = tempfile::tempdir()?;
+        let vault = ws.path().join("vault");
+        std::fs::create_dir_all(&vault)?;
+        std::fs::write(vault.join("README.md"), "# Spark vault\n")?;
+        let previous_root = std::env::var(vault_batch::OBSIDIAN_CAPABILITY_ROOT_ENV).ok();
+        std::env::set_var(
+            vault_batch::OBSIDIAN_CAPABILITY_ROOT_ENV,
+            vault.to_string_lossy().as_ref(),
+        );
+
+        let scripted = vec![
+            GenerationResult {
+                text: r#"{"action":"call_tool","payload":{"name":"obsidian_vault_readonly","arguments":{"vault_path":".","inventory_only":true}}}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 40,
+                generated_tokens: 20,
+            },
+            GenerationResult {
+                text: r#"{"action":"final_answer","payload":"Vault inventory completed."}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 50,
+                generated_tokens: 10,
+            },
+        ];
+        let (handle, _) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let mut agent = LocalSparkAgent::new(handle);
+        let mut cfg = evr_engine::EvrUniversalConfig::default();
+        cfg.n_ctx = 4096;
+        cfg.max_tokens = 512;
+        agent.set_telemetry_config(cfg, ws.path().canonicalize()?);
+        agent.register_tool(Box::new(vault_batch::ObsidianVaultReadOnlyTool::new(
+            agent.evr_cfg.clone().unwrap(),
+            ws.path().canonicalize()?,
+        )));
+
+        let manifest = agent.capability_manifest();
+        assert_eq!(manifest["schema"], "spark-capabilities-v1");
+        assert_eq!(
+            manifest["capabilities"][vault_batch::OBSIDIAN_CAPABILITY_NAME]["configured"],
+            true
+        );
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut session = agent.start("Inspect my Obsidian vault", cancel).await?;
+        let outcome = session.run_until_yield(3).await?;
+        assert_eq!(
+            outcome,
+            AgentOutcome::Success("Vault inventory completed.".into())
+        );
+        assert_eq!(session.recorded_tools().len(), 1);
+        assert_eq!(session.recorded_tools()[0].tool, "obsidian_vault_readonly");
+        assert!(session.recorded_tools()[0].result.contains("ok"));
+
+        match previous_root {
+            Some(value) => std::env::set_var(vault_batch::OBSIDIAN_CAPABILITY_ROOT_ENV, value),
+            None => std::env::remove_var(vault_batch::OBSIDIAN_CAPABILITY_ROOT_ENV),
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_ask_user_resume_continuity() -> Result<()> {
