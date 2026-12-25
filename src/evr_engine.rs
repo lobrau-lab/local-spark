@@ -133,11 +133,11 @@ fn load_default_auth_token() -> Option<String> {
     let meta = std::fs::metadata(&path).ok()?;
     let mode = meta.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
-        eprintln!(
+        crate::ui::emit_diagnostic(&format!(
             "[spark] refusing auth_token at {} with insecure permissions {:04o} (must be <= 0600)",
             path.display(),
             mode
-        );
+        ));
         return None;
     }
     std::fs::read_to_string(&path)

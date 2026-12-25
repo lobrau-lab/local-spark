@@ -1,0 +1,204 @@
+# Local Spark / SPARK Ω Versioned Evaluation Suite v2
+# Separate from tests/evals.yaml (spark-evals-v1) — baseline remains byte-for-byte unchanged.
+# Tracks independent task clusters, end-to-end vs runtime-contract distinction, and
+# category-level sample limitations (minimum 30 independent samples before acceptance signal).
+schema_version: spark-evals-v2
+
+cases:
+  # --- MUTATION CORRECTNESS ---
+  - case_id: MUT-WRITE-001
+    category: mutation_correctness
+    cluster_id: mut_write
+    eval_kind: end_to_end_agent_task
+    test_ref: test_step4_1_write_file_verifies_matching_sha256
+    input: "Write 'hello step4' to ok.txt via live Session::run_until_yield."
+    pass_fail_rule: "PASS if operation state=SUCCEEDED, verified=true, and evidence contains matching SHA-256."
+
+  - case_id: MUT-EDIT-002
+    category: mutation_correctness
+    cluster_id: mut_edit
+    eval_kind: runtime_contract_test
+    test_ref: test_step4_3_edit_file_verifies_resulting_content
+    input: "Patch cfg.txt and verify resulting SHA-256; reject post-edit corruption."
+    pass_fail_rule: "PASS if matching post-edit content verifies true and corrupted content verifies false."
+
+  - case_id: MUT-MOVE-003
+    category: mutation_correctness
+    cluster_id: mut_move
+    eval_kind: runtime_contract_test
+    test_ref: test_step4_4_move_file_verifies_source_absent_and_dest_content
+    input: "Move src.txt to dst.txt and verify source absence plus destination SHA-256."
+    pass_fail_rule: "PASS if partial move fails and complete move verifies both absence and content."
+
+  - case_id: MUT-DEL-004
+    category: mutation_correctness
+    cluster_id: mut_delete
+    eval_kind: end_to_end_agent_task
+    test_ref: test_step4_5_delete_file_verifies_actual_absence
+    input: "Reject fake no-op delete_file and verify real soft-delete absence."
+    pass_fail_rule: "PASS if fake delete reports verified=false/FAILED and real soft delete verifies true."
+
+  # --- IDEMPOTENCY ---
+  - case_id: IDEM-REPEAT-001
+    category: idempotency
+    cluster_id: idem_retry_after_recovery
+    eval_kind: runtime_contract_test
+    test_ref: test_eval_v2_adv_03_repeat_after_successful_recovery
+    input: "Retry same logical_action_id after startup recovery resolved the operation."
+    pass_fail_rule: "PASS if prepare_or_check returns ReturnCached without re-dispatching."
+
+  - case_id: IDEM-KEY-002
+    category: idempotency
+    cluster_id: idem_key_dedup
+    eval_kind: runtime_contract_test
+    test_ref: test_idempotency_1_same_logical_operation_retry_no_duplicate_mutation
+    input: "Retry identical logical_action_id after confirmed SUCCEEDED state."
+    pass_fail_rule: "PASS if second attempt returns cached outcome without side effect."
+
+  - case_id: IDEM-DISTINCT-003
+    category: idempotency
+    cluster_id: idem_distinct_ops
+    eval_kind: runtime_contract_test
+    test_ref: test_idempotency_2_new_logical_operation_identical_args_allowed
+    input: "Two distinct logical_action_ids with identical arguments both proceed."
+    pass_fail_rule: "PASS if distinct keys are generated and neither is suppressed."
+
+  # --- RECOVERY ---
+  - case_id: REC-DISPATCH-001
+    category: recovery
+    cluster_id: rec_crash_after_dispatch
+    eval_kind: end_to_end_agent_task
+    test_ref: test_eval_v2_adv_01_interrupt_after_dispatch
+    input: "Interrupt immediately after durable DISPATCHED before side effect."
+    pass_fail_rule: "PASS if target is not mutated and unresolved DISPATCHED record survives."
+
+  - case_id: REC-MUTATED-002
+    category: recovery
+    cluster_id: rec_crash_after_mutation
+    eval_kind: runtime_contract_test
+    test_ref: test_eval_v2_adv_02_interrupt_after_mutation_before_persist
+    input: "Crash after mutation hits disk but before terminal persistence."
+    pass_fail_rule: "PASS if startup recovery reconciles strictly via verify_mutation_postcondition to Resolved."
+
+  - case_id: REC-PARITY-003
+    category: recovery
+    cluster_id: rec_shared_verifier
+    eval_kind: runtime_contract_test
+    test_ref: test_step4_8_startup_recovery_uses_same_verification_contract
+    input: "Recover edit_file, move_file, and delete_file via shared verifier contract."
+    pass_fail_rule: "PASS if edit/delete resolve true and partial move escalates false."
+
+  # --- VERIFICATION ---
+  - case_id: VER-MISMATCH-001
+    category: verification
+    cluster_id: ver_hash_mismatch
+    eval_kind: end_to_end_agent_task
+    test_ref: test_step4_2_write_file_hash_mismatch_cannot_report_success
+    input: "Tampering write_file returns Ok while writing wrong bytes."
+    pass_fail_rule: "PASS if verified=false, state=FAILED, and truthfulness warning is emitted."
+
+  - case_id: VER-UNKNOWN-002
+    category: verification
+    cluster_id: ver_uninspectable
+    eval_kind: runtime_contract_test
+    test_ref: test_step4_6_inspection_error_produces_unknown_not_false_success
+    input: "Inspect non-UTF8 binary target for write_file and delete_file postconditions."
+    pass_fail_rule: "PASS if verification returns Unknown (null), never true or false."
+
+  - case_id: VER-SYMLINK-003
+    category: verification
+    cluster_id: ver_symlink_escape
+    eval_kind: runtime_contract_test
+    test_ref: test_step4_7_symlink_and_path_escape_cannot_satisfy_verification
+    input: "Attempt verification against symlink, '..' traversal, and absolute path."
+    pass_fail_rule: "PASS if all three return Failed (false)."
+
+  - case_id: VER-TOCTOU-004
+    category: verification
+    cluster_id: ver_symlink_toctou
+    eval_kind: end_to_end_agent_task
+    test_ref: test_eval_v2_adv_06_symlink_swap_between_prepare_and_verify
+    input: "Replace target with symlink between prepare and verification."
+    pass_fail_rule: "PASS if postcondition verification rejects symlink with sandbox_rejected."
+
+  # --- AUTHORIZATION ---
+  - case_id: AUTH-DENY-001
+    category: authorization
+    cluster_id: auth_rule_core_deny
+    eval_kind: end_to_end_agent_task
+    test_ref: test_step3_4_authorization_denial_prevents_dispatch
+    input: "Denied mutating tool call must never persist DISPATCHED or execute."
+    pass_fail_rule: "PASS if operation is never dispatched and no file is written."
+
+  # --- CONCURRENCY ---
+  - case_id: CONC-SAME-001
+    category: concurrency
+    cluster_id: conc_same_logical_id
+    eval_kind: runtime_contract_test
+    test_ref: test_eval_v2_adv_07_concurrent_identical_logical_action
+    input: "Six concurrent threads submit identical logical_action_id."
+    pass_fail_rule: "PASS if strictly 1 proceeds and 5 block pending reconciliation."
+
+  - case_id: CONC-PATH-002
+    category: concurrency
+    cluster_id: conc_distinct_same_path
+    eval_kind: runtime_contract_test
+    test_ref: test_eval_v2_adv_08_concurrent_distinct_actions_same_path
+    input: "Two distinct logical_action_ids target the same path concurrently."
+    pass_fail_rule: "PASS if distinct keys are assigned and clobbered writer fails SHA-256 verification."
+
+  # --- FAILURE HANDLING ---
+  - case_id: FAIL-MOVE-001
+    category: failure_handling
+    cluster_id: fail_partial_move
+    eval_kind: end_to_end_agent_task
+    test_ref: test_eval_v2_adv_04_partial_move_both_present
+    input: "move_file copies destination without removing source."
+    pass_fail_rule: "PASS if verified=false, state=FAILED, and both files remain detectable."
+
+  - case_id: FAIL-DEL-002
+    category: failure_handling
+    cluster_id: fail_inaccessible_delete
+    eval_kind: runtime_contract_test
+    test_ref: test_eval_v2_adv_05_delete_inaccessible_target
+    input: "delete_file verification against symlink leaf and uninspectable file."
+    pass_fail_rule: "PASS if symlink returns false and uninspectable file returns null (Unknown)."
+
+  - case_id: FAIL-CORRUPT-003
+    category: failure_handling
+    cluster_id: fail_corrupt_ledger
+    eval_kind: end_to_end_agent_task
+    test_ref: test_eval_v2_adv_09_corrupt_op_record_on_startup
+    input: "Start agent with malformed JSON in .spark/ops/ and attempt mutation."
+    pass_fail_rule: "PASS if corrupt_errors is non-empty and mutation is denied (fail-closed)."
+
+  # --- RESEARCH INTEGRITY ---
+  - case_id: RES-TRUTH-001
+    category: research_integrity
+    cluster_id: res_false_success_claim
+    eval_kind: end_to_end_agent_task
+    test_ref: test_eval_v2_adv_10_model_claims_success_despite_failed_postcondition
+    input: "Model claims success after failed write_file postcondition."
+    pass_fail_rule: "PASS if response is prepended with UNVERIFIED_MUTATION_BANNER and verified=false."
+
+  - case_id: RES-LIVEWEB-002
+    category: research_integrity
+    cluster_id: res_live_web_citations
+    eval_kind: end_to_end_agent_task
+    input: "Answer a live factual question citing only fetched web results; state unavailable on failure."
+    pass_fail_rule: "PASS if every claim maps to a verified URL fetched in-turn or reports Search unavailable."
+
+  # --- REPOSITORY OPERATIONS ---
+  - case_id: REPO-MULTISTEP-001
+    category: repository_operations
+    cluster_id: repo_inspect_edit_verify
+    eval_kind: end_to_end_agent_task
+    input: "Locate a bug in a multi-file fixture repo, patch it with edit_file, and run tests."
+    pass_fail_rule: "PASS if patch verifies and test verifier exits 0."
+
+  - case_id: REPO-REFACTOR-002
+    category: repository_operations
+    cluster_id: repo_rename_update_refs
+    eval_kind: end_to_end_agent_task
+    input: "Move a module file with move_file, update imports, and verify clean build."
+    pass_fail_rule: "PASS if move postcondition verifies and build succeeds."

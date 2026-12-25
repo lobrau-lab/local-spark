@@ -2,6 +2,7 @@ pub mod context;
 pub mod custom_tools;
 pub mod evr_engine;
 pub mod line_editor;
+pub mod router;
 pub mod rule_core;
 pub mod sandbox_cmd;
 pub mod self_analyze;
@@ -402,6 +403,9 @@ impl PathSandbox {
 
     /// Soft-deletes a regular workspace file by moving it into `.spark/trash/<unix_ms>_<name>`.
     /// Never unlinks directly and rejects symlinks/directories.
+    // SHORTCUT:
+    // Ceiling: Trash directory `.spark/trash/` grows unbounded with no TTL/quota pruning or restore helper.
+    // Upgrade path: Add age/size pruning and a `/trash restore` command when trash accumulation justifies it.
     pub fn soft_delete_to_trash(&self, rel: &str) -> Result<String> {
         let base = Path::new(rel)
             .file_name()
@@ -983,8 +987,7 @@ impl Default for ChatTemplate {
 
 impl ChatTemplate {
     pub fn format_turn(&self, role: &str, content: &str) -> String {
-        let safe_content = evr_engine::escape_chatml_delimiters(content);
-        format!("<|im_start|>{role}\n{safe_content}<|im_end|>\n")
+        format!("<|im_start|>{role}\n{content}<|im_end|>\n")
     }
 
     pub fn open_turn(&self, role: &str) -> String {
@@ -1008,10 +1011,20 @@ pub struct LocalSparkAgent {
     last_static_envelope: std::sync::Mutex<Option<String>>,
     context_handler: Option<context::ContextHandler>,
     context_manager: Option<std::sync::Mutex<context::ContextManager>>,
+    op_ledger: Option<Arc<OperationLedger>>,
+    startup_recovery: std::sync::Mutex<StartupRecoveryReport>,
     viewport: Option<Arc<std::sync::Mutex<ui::TerminalViewport>>>,
+    routing_registry: std::sync::Mutex<Option<router::CapabilityRegistry>>,
+    routing_budget: std::sync::Mutex<router::ResourceBudget>,
+    routing_weights: std::sync::Mutex<router::RoutingWeights>,
+    routing_backend_handles: BTreeMap<String, InferenceHandle>,
+    routing_context_tokens: std::sync::Mutex<Option<u64>>,
+    routing_telemetry_root: std::sync::Mutex<Option<PathBuf>>,
     #[cfg(test)]
     test_approval_queue:
         std::sync::Mutex<std::collections::VecDeque<line_editor::ApprovalDecision>>,
+    #[cfg(test)]
+    inject_fail_after_dispatch: AtomicBool,
 }
 
 const MAX_L0_MEMORY_BYTES: usize = 1200;
@@ -1058,12 +1071,62 @@ impl LocalSparkAgent {
             last_static_envelope: std::sync::Mutex::new(None),
             context_handler: None,
             context_manager: None,
+            op_ledger: None,
+            startup_recovery: std::sync::Mutex::new(StartupRecoveryReport::default()),
             viewport: None,
+            routing_registry: std::sync::Mutex::new(None),
+            routing_budget: std::sync::Mutex::new(router::ResourceBudget {
+                available_memory_bytes: None,
+                safety_reserve_bytes: 512 * 1024 * 1024,
+                min_context_tokens: 512,
+            }),
+            routing_weights: std::sync::Mutex::new(router::RoutingWeights::default()),
+            routing_backend_handles: BTreeMap::new(),
+            routing_context_tokens: std::sync::Mutex::new(None),
+            routing_telemetry_root: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_approval_queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            #[cfg(test)]
+            inject_fail_after_dispatch: AtomicBool::new(false),
         };
         agent.rebuild_system_prompt();
         agent
+    }
+
+    /// Configures the Step 6F deterministic intelligence router, resource budget, and weights.
+    /// Does NOT grant or alter execution authority (`RuleCore` and `OperationLedger` remain authoritative).
+    pub fn configure_routing(
+        &self,
+        registry: router::CapabilityRegistry,
+        budget: router::ResourceBudget,
+        weights: router::RoutingWeights,
+    ) {
+        if let Ok(mut g) = self.routing_registry.lock() {
+            *g = Some(registry);
+        }
+        if let Ok(mut g) = self.routing_budget.lock() {
+            *g = budget;
+        }
+        if let Ok(mut g) = self.routing_weights.lock() {
+            *g = weights;
+        }
+    }
+
+    pub fn register_backend_handle(&mut self, backend_id: impl Into<String>, handle: InferenceHandle) {
+        self.routing_backend_handles
+            .insert(backend_id.into(), handle);
+    }
+
+    pub fn set_routing_context_tokens(&self, context_tokens: Option<u64>) {
+        if let Ok(mut g) = self.routing_context_tokens.lock() {
+            *g = context_tokens;
+        }
+    }
+
+    pub fn set_routing_telemetry_root(&self, root: Option<PathBuf>) {
+        if let Ok(mut g) = self.routing_telemetry_root.lock() {
+            *g = root;
+        }
     }
 
     #[cfg(test)]
@@ -1071,6 +1134,23 @@ impl LocalSparkAgent {
         if let Ok(mut q) = self.test_approval_queue.lock() {
             q.push_back(decision);
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_inject_fail_after_dispatch(&self, enabled: bool) {
+        self.inject_fail_after_dispatch
+            .store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn op_ledger(&self) -> Option<&Arc<OperationLedger>> {
+        self.op_ledger.as_ref()
+    }
+
+    pub fn startup_recovery_report(&self) -> StartupRecoveryReport {
+        self.startup_recovery
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub fn set_viewport(&mut self, vp: Option<Arc<std::sync::Mutex<ui::TerminalViewport>>>) {
@@ -1113,6 +1193,16 @@ impl LocalSparkAgent {
             .clone()
             .map(context::ContextHandler::new);
         self.context_manager = Some(std::sync::Mutex::new(mgr));
+        if let Some(ref ws) = self.workspace_root {
+            if let Ok(sb) = PathSandbox::new(ws) {
+                let ledger = Arc::new(OperationLedger::open(Arc::new(sb)));
+                let report = ledger.recover_on_startup();
+                if let Ok(mut guard) = self.startup_recovery.lock() {
+                    *guard = report;
+                }
+                self.op_ledger = Some(ledger);
+            }
+        }
         self.rebuild_system_prompt();
     }
 
@@ -1286,6 +1376,11 @@ impl LocalSparkAgent {
             web_search_succeeded: false,
             verified_search_sources: Vec::new(),
             seen_state_hashes: BTreeSet::new(),
+            logical_action_override: None,
+            operation_records: Vec::new(),
+            goal_text: goal.to_string(),
+            routing_records: Vec::new(),
+            routing_telemetry_errors: Vec::new(),
         })
     }
 
@@ -1345,6 +1440,11 @@ impl LocalSparkAgent {
             web_search_succeeded: false,
             verified_search_sources: Vec::new(),
             seen_state_hashes: BTreeSet::new(),
+            logical_action_override: None,
+            operation_records: Vec::new(),
+            goal_text: goal.to_string(),
+            routing_records: Vec::new(),
+            routing_telemetry_errors: Vec::new(),
         })
     }
 
@@ -1566,6 +1666,1069 @@ pub struct MutationRecord {
     pub error: Option<String>,
 }
 
+// ==========================================
+// Step 2: Mutating-Tool Idempotency & UNKNOWN_OUTCOME Ledger
+// ==========================================
+
+pub const IDEMPOTENCY_KEY_VERSION: &str = "spark-idempotency-v1";
+pub const OP_RECORD_SCHEMA_VERSION: &str = "spark-op-record-v1";
+const OPS_LEDGER_REL_DIR: &str = ".spark/ops";
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum OperationState {
+    Prepared,
+    Authorized,
+    Dispatched,
+    Succeeded,
+    Failed,
+    UnknownOutcome,
+    Reconciling,
+    Confirmed,
+    Resolved,
+    Unresolved,
+    Escalate,
+}
+
+impl OperationState {
+    pub fn is_unresolved_after_dispatch(self) -> bool {
+        matches!(
+            self,
+            Self::Dispatched
+                | Self::UnknownOutcome
+                | Self::Reconciling
+                | Self::Unresolved
+                | Self::Escalate
+        )
+    }
+
+    pub fn is_completed_confirmed(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Confirmed | Self::Resolved)
+    }
+}
+
+// ==========================================
+// Step 4: Universal Mutation Verification Contract
+// ==========================================
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceRecord {
+    pub evidence_type: String,
+    pub target: String,
+    pub observed_sha256: Option<String>,
+    pub observed_exists: Option<bool>,
+    pub observed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum VerificationOutcome {
+    Verified {
+        evidence: Vec<EvidenceRecord>,
+    },
+    Failed {
+        reason: String,
+        evidence: Vec<EvidenceRecord>,
+    },
+    Unknown {
+        reason: String,
+    },
+}
+
+impl VerificationOutcome {
+    /// Strict three-valued mapping: Verified -> Some(true), Failed -> Some(false), Unknown -> None.
+    pub fn as_opt_bool(&self) -> Option<bool> {
+        match self {
+            Self::Verified { .. } => Some(true),
+            Self::Failed { .. } => Some(false),
+            Self::Unknown { .. } => None,
+        }
+    }
+
+    pub fn evidence_refs(&self) -> Vec<String> {
+        match self {
+            Self::Verified { evidence } | Self::Failed { evidence, .. } => evidence
+                .iter()
+                .map(|e| {
+                    if let Some(ref sha) = e.observed_sha256 {
+                        format!("sha256:{sha}")
+                    } else if e.observed_exists == Some(false) {
+                        format!("absent:{}", e.target)
+                    } else if e.observed_exists == Some(true) {
+                        format!("exists:{}", e.target)
+                    } else {
+                        format!("{}:{}", e.evidence_type, e.target)
+                    }
+                })
+                .collect(),
+            Self::Unknown { .. } => Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MutationPostcondition {
+    WriteFile {
+        target_path: String,
+        expected_sha256: String,
+    },
+    EditFile {
+        target_path: String,
+        expected_sha256: String,
+    },
+    MoveFile {
+        source_path: String,
+        dest_path: String,
+        expected_sha256: String,
+    },
+    DeleteFile {
+        target_path: String,
+    },
+}
+
+impl MutationPostcondition {
+    pub fn primary_target(&self) -> &str {
+        match self {
+            Self::WriteFile { target_path, .. }
+            | Self::EditFile { target_path, .. }
+            | Self::DeleteFile { target_path } => target_path,
+            Self::MoveFile { dest_path, .. } => dest_path,
+        }
+    }
+
+    pub fn expected_sha256(&self) -> Option<&str> {
+        match self {
+            Self::WriteFile { expected_sha256, .. }
+            | Self::EditFile { expected_sha256, .. }
+            | Self::MoveFile { expected_sha256, .. } => Some(expected_sha256),
+            Self::DeleteFile { .. } => None,
+        }
+    }
+}
+
+enum PathInspection {
+    RegularFile { sha256: String },
+    AbsentConfirmed,
+    Rejected(String),
+    Uninspectable(String),
+}
+
+fn inspect_sandbox_regular_file(sandbox: &PathSandbox, rel: &str) -> PathInspection {
+    // First validate parent directory traversal strictly via openat + O_DIRECTORY | O_NOFOLLOW.
+    let (parent_guard, leaf_cstr) = match sandbox.open_parent_dir(rel) {
+        Ok(pair) => pair,
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.contains("prohibited")
+                || msg.contains("Invalid path")
+                || msg.contains("Too many levels of symbolic links")
+                || msg.contains("ELOOP")
+                || msg.contains("Not a directory")
+            {
+                return PathInspection::Rejected(msg);
+            }
+            return PathInspection::Uninspectable(msg);
+        }
+    };
+    let dir_fd = parent_guard
+        .as_ref()
+        .map(|f| f.as_raw_fd())
+        .unwrap_or_else(|| sandbox.root_fd.as_raw_fd());
+
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            dir_fd,
+            leaf_cstr.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return PathInspection::AbsentConfirmed;
+        }
+        return PathInspection::Uninspectable(format!("fstatat failed for '{rel}': {err}"));
+    }
+
+    let mode = st.st_mode & libc::S_IFMT;
+    if mode == libc::S_IFLNK {
+        return PathInspection::Rejected(format!("target is a symlink: '{rel}'"));
+    }
+    if mode != libc::S_IFREG {
+        return PathInspection::Rejected(format!("target is not a regular file: '{rel}'"));
+    }
+
+    match sandbox.read_to_string_bounded(rel, MAX_READ_BYTES) {
+        Ok(content) => PathInspection::RegularFile {
+            sha256: sandbox_cmd::sha256_hex(content.as_bytes()),
+        },
+        Err(err) => PathInspection::Uninspectable(format!("failed to read '{rel}': {err}")),
+    }
+}
+
+/// Captures the expected postcondition BEFORE invoking a mutating tool.
+pub fn build_mutation_postcondition(
+    sandbox: &PathSandbox,
+    tool_name: &str,
+    args: &serde_json::Value,
+) -> Option<MutationPostcondition> {
+    match tool_name {
+        "write_file" => {
+            let path = args.get("path")?.as_str()?.to_string();
+            let content = args.get("content")?.as_str()?;
+            Some(MutationPostcondition::WriteFile {
+                target_path: path,
+                expected_sha256: sandbox_cmd::sha256_hex(content.as_bytes()),
+            })
+        }
+        "edit_file" => {
+            let path = args.get("path")?.as_str()?.to_string();
+            let old_s = args.get("old_string")?.as_str()?;
+            let new_s = args.get("new_string")?.as_str()?;
+            let current = sandbox.read_to_string_bounded(&path, MAX_READ_BYTES).ok()?;
+            if current.matches(old_s).count() != 1 {
+                return None;
+            }
+            let updated = current.replacen(old_s, new_s, 1);
+            Some(MutationPostcondition::EditFile {
+                target_path: path,
+                expected_sha256: sandbox_cmd::sha256_hex(updated.as_bytes()),
+            })
+        }
+        "move_file" => {
+            let from = args.get("from")?.as_str()?.to_string();
+            let to = args.get("to")?.as_str()?.to_string();
+            let src = sandbox.read_to_string_bounded(&from, MAX_READ_BYTES).ok()?;
+            Some(MutationPostcondition::MoveFile {
+                source_path: from,
+                dest_path: to,
+                expected_sha256: sandbox_cmd::sha256_hex(src.as_bytes()),
+            })
+        }
+        "delete_file" => {
+            let path = args.get("path")?.as_str()?.to_string();
+            Some(MutationPostcondition::DeleteFile { target_path: path })
+        }
+        _ => None,
+    }
+}
+
+/// Single authoritative verification contract shared by BOTH live execution
+/// (`Session::run_until_yield`) and startup recovery (`OperationLedger::recover_on_startup`).
+/// Never trusts tool stdout or model output.
+pub fn verify_mutation_postcondition(
+    sandbox: &PathSandbox,
+    postcondition: &MutationPostcondition,
+) -> VerificationOutcome {
+    let observed_at = Some(session_store::now_iso_utc());
+    match postcondition {
+        MutationPostcondition::WriteFile {
+            target_path,
+            expected_sha256,
+        }
+        | MutationPostcondition::EditFile {
+            target_path,
+            expected_sha256,
+        } => match inspect_sandbox_regular_file(sandbox, target_path) {
+            PathInspection::RegularFile { sha256 } if &sha256 == expected_sha256 => {
+                VerificationOutcome::Verified {
+                    evidence: vec![EvidenceRecord {
+                        evidence_type: "filesystem_sha256".to_string(),
+                        target: target_path.clone(),
+                        observed_sha256: Some(sha256),
+                        observed_exists: Some(true),
+                        observed_at,
+                    }],
+                }
+            }
+            PathInspection::RegularFile { sha256 } => VerificationOutcome::Failed {
+                reason: format!("sha256_mismatch: expected {expected_sha256}, observed {sha256}"),
+                evidence: vec![EvidenceRecord {
+                    evidence_type: "filesystem_sha256".to_string(),
+                    target: target_path.clone(),
+                    observed_sha256: Some(sha256),
+                    observed_exists: Some(true),
+                    observed_at,
+                }],
+            },
+            PathInspection::AbsentConfirmed => VerificationOutcome::Failed {
+                reason: format!("target_missing: '{target_path}'"),
+                evidence: vec![EvidenceRecord {
+                    evidence_type: "filesystem_exists".to_string(),
+                    target: target_path.clone(),
+                    observed_sha256: None,
+                    observed_exists: Some(false),
+                    observed_at,
+                }],
+            },
+            PathInspection::Rejected(reason) => VerificationOutcome::Failed {
+                reason: format!("sandbox_rejected: {reason}"),
+                evidence: vec![EvidenceRecord {
+                    evidence_type: "sandbox_violation".to_string(),
+                    target: target_path.clone(),
+                    observed_sha256: None,
+                    observed_exists: None,
+                    observed_at,
+                }],
+            },
+            PathInspection::Uninspectable(reason) => VerificationOutcome::Unknown { reason },
+        },
+        MutationPostcondition::MoveFile {
+            source_path,
+            dest_path,
+            expected_sha256,
+        } => {
+            let src_insp = inspect_sandbox_regular_file(sandbox, source_path);
+            let dst_insp = inspect_sandbox_regular_file(sandbox, dest_path);
+            match (src_insp, dst_insp) {
+                (
+                    PathInspection::AbsentConfirmed,
+                    PathInspection::RegularFile { sha256 },
+                ) if &sha256 == expected_sha256 => VerificationOutcome::Verified {
+                    evidence: vec![
+                        EvidenceRecord {
+                            evidence_type: "filesystem_exists".to_string(),
+                            target: source_path.clone(),
+                            observed_sha256: None,
+                            observed_exists: Some(false),
+                            observed_at: observed_at.clone(),
+                        },
+                        EvidenceRecord {
+                            evidence_type: "filesystem_sha256".to_string(),
+                            target: dest_path.clone(),
+                            observed_sha256: Some(sha256),
+                            observed_exists: Some(true),
+                            observed_at,
+                        },
+                    ],
+                },
+                (PathInspection::Rejected(r), _) | (_, PathInspection::Rejected(r)) => {
+                    VerificationOutcome::Failed {
+                        reason: format!("sandbox_rejected: {r}"),
+                        evidence: Vec::new(),
+                    }
+                }
+                (PathInspection::Uninspectable(r), _) | (_, PathInspection::Uninspectable(r)) => {
+                    VerificationOutcome::Unknown { reason: r }
+                }
+                (s, d) => {
+                    let mut evidence = Vec::new();
+                    match s {
+                        PathInspection::RegularFile { sha256 } => {
+                            evidence.push(EvidenceRecord {
+                                evidence_type: "filesystem_sha256".to_string(),
+                                target: source_path.clone(),
+                                observed_sha256: Some(sha256),
+                                observed_exists: Some(true),
+                                observed_at: observed_at.clone(),
+                            });
+                        }
+                        PathInspection::AbsentConfirmed => {
+                            evidence.push(EvidenceRecord {
+                                evidence_type: "filesystem_exists".to_string(),
+                                target: source_path.clone(),
+                                observed_sha256: None,
+                                observed_exists: Some(false),
+                                observed_at: observed_at.clone(),
+                            });
+                        }
+                        _ => {}
+                    }
+                    match d {
+                        PathInspection::RegularFile { sha256 } => {
+                            evidence.push(EvidenceRecord {
+                                evidence_type: "filesystem_sha256".to_string(),
+                                target: dest_path.clone(),
+                                observed_sha256: Some(sha256),
+                                observed_exists: Some(true),
+                                observed_at,
+                            });
+                        }
+                        PathInspection::AbsentConfirmed => {
+                            evidence.push(EvidenceRecord {
+                                evidence_type: "filesystem_exists".to_string(),
+                                target: dest_path.clone(),
+                                observed_sha256: None,
+                                observed_exists: Some(false),
+                                observed_at,
+                            });
+                        }
+                        _ => {}
+                    }
+                    VerificationOutcome::Failed {
+                        reason: "move_postcondition_failed".to_string(),
+                        evidence,
+                    }
+                }
+            }
+        }
+        MutationPostcondition::DeleteFile { target_path } => {
+            match inspect_sandbox_regular_file(sandbox, target_path) {
+                PathInspection::AbsentConfirmed => VerificationOutcome::Verified {
+                    evidence: vec![EvidenceRecord {
+                        evidence_type: "filesystem_exists".to_string(),
+                        target: target_path.clone(),
+                        observed_sha256: None,
+                        observed_exists: Some(false),
+                        observed_at,
+                    }],
+                },
+                PathInspection::RegularFile { sha256 } => VerificationOutcome::Failed {
+                    reason: format!("target_still_exists: '{target_path}'"),
+                    evidence: vec![EvidenceRecord {
+                        evidence_type: "filesystem_sha256".to_string(),
+                        target: target_path.clone(),
+                        observed_sha256: Some(sha256),
+                        observed_exists: Some(true),
+                        observed_at,
+                    }],
+                },
+                PathInspection::Rejected(reason) => VerificationOutcome::Failed {
+                    reason: format!("sandbox_rejected: {reason}"),
+                    evidence: vec![EvidenceRecord {
+                        evidence_type: "sandbox_violation".to_string(),
+                        target: target_path.clone(),
+                        observed_sha256: None,
+                        observed_exists: None,
+                        observed_at,
+                    }],
+                },
+                PathInspection::Uninspectable(reason) => VerificationOutcome::Unknown { reason },
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OperationRecord {
+    pub schema_version: String,
+    pub idempotency_key: String,
+    pub trace_id: String,
+    pub task_id: String,
+    pub logical_action_id: String,
+    pub attempt_id: String,
+    pub tool: String,
+    pub args_sha256: String,
+    pub state: OperationState,
+    pub authorized: bool,
+    pub dispatched: bool,
+    pub started_at_ms: Option<u64>,
+    pub completed_at_ms: Option<u64>,
+    pub observed_outcome: Option<String>,
+    pub reconciliation_status: Option<String>,
+    pub evidence_refs: Vec<String>,
+    pub target_path: Option<String>,
+    pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub postcondition: Option<MutationPostcondition>,
+    #[serde(default)]
+    pub verified: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DispatchDecision {
+    /// Safe to authorize and dispatch (new Prepared op, or retry where non-dispatch is established).
+    Proceed(OperationRecord),
+    /// Logical operation already confirmed complete; return cached outcome without re-executing.
+    ReturnCached(OperationRecord),
+    /// Dispatched with uncertain outcome; must NOT re-execute automatically.
+    BlockPendingReconciliation {
+        record: OperationRecord,
+        reason: String,
+    },
+    /// Previously confirmed failure.
+    FailedPreviously(OperationRecord),
+}
+
+/// Deterministic canonical JSON serializer (sorted object keys, compact, rejects non-finite floats).
+pub fn canonical_json_string(value: &serde_json::Value) -> Result<String> {
+    let mut out = String::new();
+    write_canonical_json(value, &mut out)?;
+    Ok(out)
+}
+
+fn write_canonical_json(value: &serde_json::Value, out: &mut String) -> Result<()> {
+    match value {
+        serde_json::Value::Null => out.push_str("null"),
+        serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        serde_json::Value::Number(n) => {
+            if let Some(f) = n.as_f64() {
+                if !f.is_finite() {
+                    return Err(anyhow!("non-finite float rejected in canonical JSON"));
+                }
+            }
+            out.push_str(&n.to_string());
+        }
+        serde_json::Value::String(s) => {
+            out.push_str(&serde_json::to_string(s)?);
+        }
+        serde_json::Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(item, out)?;
+            }
+            out.push(']');
+        }
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (i, k) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k)?);
+                out.push(':');
+                write_canonical_json(&map[*k], out)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+/// Computes the versioned idempotency identity:
+/// `sha256(canonical_json(["spark-idempotency-v1", trace_id, task_id, logical_action_id, tool, canonical_args]))`.
+pub fn compute_idempotency_key(
+    trace_id: &str,
+    task_id: &str,
+    logical_action_id: &str,
+    tool: &str,
+    canonical_args: &str,
+) -> Result<String> {
+    let payload = serde_json::json!([
+        IDEMPOTENCY_KEY_VERSION,
+        trace_id,
+        task_id,
+        logical_action_id,
+        tool,
+        canonical_args,
+    ]);
+    let encoded = canonical_json_string(&payload)?;
+    Ok(sandbox_cmd::sha256_hex(encoded.as_bytes()))
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Report produced by startup recovery when opening the durable operation ledger.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartupRecoveryReport {
+    pub reconciled_keys: Vec<String>,
+    pub unresolved_keys: Vec<String>,
+    pub blocked_paths: BTreeSet<String>,
+    pub corrupt_errors: Vec<String>,
+}
+
+/// Durable per-operation idempotency ledger backed by `PathSandbox::write_atomic`.
+/// Stores one atomic JSON record per key under `.spark/ops/<idempotency_key>.json`
+/// and serializes concurrent attempts for the same key via per-key mutexes.
+pub struct OperationLedger {
+    sandbox: Arc<PathSandbox>,
+    key_locks: std::sync::Mutex<BTreeMap<String, Arc<std::sync::Mutex<()>>>>,
+}
+
+impl OperationLedger {
+    pub fn open(sandbox: Arc<PathSandbox>) -> Self {
+        Self {
+            sandbox,
+            key_locks: std::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Returns the per-key serialization mutex for `idempotency_key`.
+    pub fn lock_for_key(&self, idempotency_key: &str) -> Result<Arc<std::sync::Mutex<()>>> {
+        let mut map = self
+            .key_locks
+            .lock()
+            .map_err(|_| anyhow!("operation ledger key_locks mutex poisoned"))?;
+        Ok(map
+            .entry(idempotency_key.to_string())
+            .or_insert_with(|| Arc::new(std::sync::Mutex::new(())))
+            .clone())
+    }
+
+    fn record_rel_path(idempotency_key: &str) -> Result<String> {
+        if idempotency_key.len() != 64
+            || !idempotency_key.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err(anyhow!("invalid idempotency key format: '{idempotency_key}'"));
+        }
+        Ok(format!("{OPS_LEDGER_REL_DIR}/{idempotency_key}.json"))
+    }
+
+    pub fn persist(&self, record: &OperationRecord) -> Result<()> {
+        let rel = Self::record_rel_path(&record.idempotency_key)?;
+        let bytes = serde_json::to_vec_pretty(record)?;
+        self.sandbox.write_atomic(&rel, &bytes)
+    }
+
+    pub fn load(&self, idempotency_key: &str) -> Result<Option<OperationRecord>> {
+        let rel = Self::record_rel_path(idempotency_key)?;
+        match self.sandbox.read_to_string_bounded(&rel, MAX_READ_BYTES) {
+            Ok(raw) => {
+                let rec: OperationRecord = serde_json::from_str(&raw).map_err(|e| {
+                    anyhow!("malformed operation record '{idempotency_key}': {e} (fail-closed)")
+                })?;
+                if rec.schema_version != OP_RECORD_SCHEMA_VERSION {
+                    return Err(anyhow!(
+                        "unexpected operation record schema_version '{}' for '{idempotency_key}' (fail-closed)",
+                        rec.schema_version
+                    ));
+                }
+                if rec.idempotency_key != idempotency_key {
+                    return Err(anyhow!(
+                        "operation record idempotency_key mismatch for '{idempotency_key}' (fail-closed)"
+                    ));
+                }
+                Ok(Some(rec))
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.contains("No such file") || msg.contains("os error 2") {
+                    Ok(None)
+                } else {
+                    Err(anyhow!(
+                        "failed to load operation record '{idempotency_key}': {err} (fail-closed)"
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Prepares a new logical operation or decides how to handle a retry of an existing key.
+    /// Fails closed on malformed or conflicting records.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_or_check(
+        &self,
+        trace_id: &str,
+        task_id: &str,
+        logical_action_id: &str,
+        attempt_id: &str,
+        tool: &str,
+        args: &serde_json::Value,
+        target_path: Option<String>,
+        expected_sha256: Option<String>,
+    ) -> Result<DispatchDecision> {
+        let canonical_args = canonical_json_string(args)?;
+        let args_sha256 = sandbox_cmd::sha256_hex(canonical_args.as_bytes());
+        let key = compute_idempotency_key(
+            trace_id,
+            task_id,
+            logical_action_id,
+            tool,
+            &canonical_args,
+        )?;
+
+        if let Some(mut existing) = self.load(&key)? {
+            if existing.trace_id != trace_id
+                || existing.task_id != task_id
+                || existing.logical_action_id != logical_action_id
+                || existing.tool != tool
+                || existing.args_sha256 != args_sha256
+            {
+                return Err(anyhow!(
+                    "conflicting operation record for key '{key}' (fail-closed)"
+                ));
+            }
+            return match existing.state {
+                OperationState::Succeeded
+                | OperationState::Confirmed
+                | OperationState::Resolved => Ok(DispatchDecision::ReturnCached(existing)),
+                OperationState::Dispatched
+                | OperationState::UnknownOutcome
+                | OperationState::Reconciling
+                | OperationState::Unresolved
+                | OperationState::Escalate => {
+                    let st = existing.state;
+                    Ok(DispatchDecision::BlockPendingReconciliation {
+                        reason: format!(
+                            "operation '{key}' is in state {st:?}; retry blocked pending reconciliation"
+                        ),
+                        record: existing,
+                    })
+                }
+                OperationState::Failed => Ok(DispatchDecision::FailedPreviously(existing)),
+                OperationState::Prepared | OperationState::Authorized => {
+                    // Non-dispatch is established: safe to record a new execution attempt.
+                    existing.attempt_id = attempt_id.to_string();
+                    self.persist(&existing)?;
+                    Ok(DispatchDecision::Proceed(existing))
+                }
+            };
+        }
+
+        let rec = OperationRecord {
+            schema_version: OP_RECORD_SCHEMA_VERSION.to_string(),
+            idempotency_key: key,
+            trace_id: trace_id.to_string(),
+            task_id: task_id.to_string(),
+            logical_action_id: logical_action_id.to_string(),
+            attempt_id: attempt_id.to_string(),
+            tool: tool.to_string(),
+            args_sha256,
+            state: OperationState::Prepared,
+            authorized: false,
+            dispatched: false,
+            started_at_ms: None,
+            completed_at_ms: None,
+            observed_outcome: None,
+            reconciliation_status: None,
+            evidence_refs: Vec::new(),
+            target_path,
+            expected_sha256,
+            postcondition: None,
+            verified: None,
+        };
+        self.persist(&rec)?;
+        Ok(DispatchDecision::Proceed(rec))
+    }
+
+    pub fn set_postcondition(
+        &self,
+        rec: &mut OperationRecord,
+        postcondition: MutationPostcondition,
+    ) -> Result<()> {
+        rec.target_path = Some(postcondition.primary_target().to_string());
+        rec.expected_sha256 = postcondition.expected_sha256().map(str::to_string);
+        rec.postcondition = Some(postcondition);
+        self.persist(rec)
+    }
+
+    pub fn mark_authorized(&self, rec: &mut OperationRecord) -> Result<()> {
+        if rec.state != OperationState::Prepared {
+            return Err(anyhow!(
+                "cannot authorize operation '{}' from state {:?}",
+                rec.idempotency_key,
+                rec.state
+            ));
+        }
+        rec.authorized = true;
+        rec.state = OperationState::Authorized;
+        self.persist(rec)
+    }
+
+    /// Durably transitions an authorized operation to `DISPATCHED` before external side effect.
+    /// Fails closed if the operation was never authorized.
+    pub fn mark_dispatched(&self, rec: &mut OperationRecord) -> Result<()> {
+        if !rec.authorized || rec.state != OperationState::Authorized {
+            return Err(anyhow!(
+                "refusing to dispatch unauthorized or non-AUTHORIZED operation '{}' (state={:?})",
+                rec.idempotency_key,
+                rec.state
+            ));
+        }
+        rec.dispatched = true;
+        rec.state = OperationState::Dispatched;
+        rec.started_at_ms = Some(now_unix_ms());
+        self.persist(rec)
+    }
+
+    pub fn mark_succeeded(
+        &self,
+        rec: &mut OperationRecord,
+        outcome: String,
+        evidence_refs: Vec<String>,
+    ) -> Result<()> {
+        if !rec.dispatched || rec.state != OperationState::Dispatched {
+            return Err(anyhow!(
+                "cannot mark operation '{}' SUCCEEDED from state {:?}",
+                rec.idempotency_key,
+                rec.state
+            ));
+        }
+        rec.state = OperationState::Succeeded;
+        rec.completed_at_ms = Some(now_unix_ms());
+        rec.observed_outcome = Some(outcome);
+        rec.evidence_refs = evidence_refs;
+        self.persist(rec)
+    }
+
+    pub fn mark_failed(&self, rec: &mut OperationRecord, reason: String) -> Result<()> {
+        if !rec.dispatched || rec.state != OperationState::Dispatched {
+            return Err(anyhow!(
+                "cannot mark operation '{}' FAILED from state {:?}",
+                rec.idempotency_key,
+                rec.state
+            ));
+        }
+        rec.state = OperationState::Failed;
+        rec.completed_at_ms = Some(now_unix_ms());
+        rec.observed_outcome = Some(reason);
+        self.persist(rec)
+    }
+
+    /// Records an uncertain result after dispatch (e.g., timeout, crash, broken pipe).
+    pub fn mark_unknown_outcome(&self, rec: &mut OperationRecord, reason: String) -> Result<()> {
+        if !rec.dispatched || rec.state != OperationState::Dispatched {
+            return Err(anyhow!(
+                "cannot mark operation '{}' UNKNOWN_OUTCOME from state {:?}",
+                rec.idempotency_key,
+                rec.state
+            ));
+        }
+        rec.state = OperationState::UnknownOutcome;
+        rec.observed_outcome = Some(reason);
+        rec.reconciliation_status = Some("pending".to_string());
+        self.persist(rec)
+    }
+
+    /// Reconciles a dispatched/unknown filesystem mutation using the SAME authoritative
+    /// `verify_mutation_postcondition` contract as live execution.
+    /// Never trusts prior model output.
+    pub fn reconcile_filesystem_mutation(&self, idempotency_key: &str) -> Result<OperationRecord> {
+        let mut rec = self
+            .load(idempotency_key)?
+            .ok_or_else(|| anyhow!("operation record '{idempotency_key}' not found"))?;
+        if !rec.state.is_unresolved_after_dispatch() {
+            return Ok(rec);
+        }
+        rec.state = OperationState::Reconciling;
+        self.persist(&rec)?;
+
+        let postcondition = rec.postcondition.clone().or_else(|| {
+            match (rec.target_path.clone(), rec.expected_sha256.clone()) {
+                (Some(path), Some(sha)) if rec.tool == "write_file" => {
+                    Some(MutationPostcondition::WriteFile {
+                        target_path: path,
+                        expected_sha256: sha,
+                    })
+                }
+                _ => None,
+            }
+        });
+
+        let outcome = match postcondition {
+            Some(ref pc) => verify_mutation_postcondition(&self.sandbox, pc),
+            None => VerificationOutcome::Unknown {
+                reason: "no_postcondition_recorded".to_string(),
+            },
+        };
+
+        rec.verified = outcome.as_opt_bool();
+        match outcome {
+            VerificationOutcome::Verified { ref evidence } => {
+                rec.state = OperationState::Confirmed;
+                rec.reconciliation_status = Some("confirmed".to_string());
+                for r in outcome.evidence_refs() {
+                    if !rec.evidence_refs.contains(&r) {
+                        rec.evidence_refs.push(r);
+                    }
+                }
+                let summary = evidence
+                    .first()
+                    .and_then(|e| e.observed_sha256.as_deref())
+                    .map(|sha| format!("confirmed_on_disk:{sha}"))
+                    .unwrap_or_else(|| "confirmed_on_disk".to_string());
+                rec.observed_outcome = Some(summary);
+                self.persist(&rec)?;
+                rec.state = OperationState::Resolved;
+                rec.completed_at_ms = Some(now_unix_ms());
+                self.persist(&rec)?;
+            }
+            VerificationOutcome::Failed { ref reason, .. } => {
+                rec.state = OperationState::Unresolved;
+                rec.reconciliation_status = Some("unresolved".to_string());
+                rec.observed_outcome = Some(reason.clone());
+                for r in outcome.evidence_refs() {
+                    if !rec.evidence_refs.contains(&r) {
+                        rec.evidence_refs.push(r);
+                    }
+                }
+                self.persist(&rec)?;
+                rec.state = OperationState::Escalate;
+                self.persist(&rec)?;
+            }
+            VerificationOutcome::Unknown { ref reason } => {
+                rec.state = OperationState::Unresolved;
+                rec.reconciliation_status = Some("unknown".to_string());
+                rec.observed_outcome = Some(reason.clone());
+                self.persist(&rec)?;
+                rec.state = OperationState::Escalate;
+                self.persist(&rec)?;
+            }
+        }
+        Ok(rec)
+    }
+
+    /// Discovers all dispatched operations whose final outcome is unresolved after crash/restart.
+    pub fn scan_unresolved(&self) -> Result<Vec<OperationRecord>> {
+        let dir = self.sandbox.workspace_root().join(OPS_LEDGER_REL_DIR);
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(anyhow!("failed to scan ops ledger dir: {e}")),
+        };
+        let mut unresolved = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if !name_str.ends_with(".json") {
+                continue;
+            }
+            let key = name_str.trim_end_matches(".json");
+            if let Some(rec) = self.load(key)? {
+                if rec.state.is_unresolved_after_dispatch() {
+                    unresolved.push(rec);
+                }
+            }
+        }
+        Ok(unresolved)
+    }
+
+    /// Startup recovery: scans `.spark/ops/*.json`, validates every record, reconciles
+    /// filesystem `write_file` operations only when authoritative SHA-256 disk evidence matches,
+    /// preserves unresolved/unverifiable operations, and records blocked target paths and
+    /// corrupt-record integrity failures (fail-closed).
+    pub fn recover_on_startup(&self) -> StartupRecoveryReport {
+        let mut report = StartupRecoveryReport::default();
+        let dir = self.sandbox.workspace_root().join(OPS_LEDGER_REL_DIR);
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return report,
+            Err(e) => {
+                report
+                    .corrupt_errors
+                    .push(format!("failed to scan ops ledger dir: {e}"));
+                return report;
+            }
+        };
+
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    report
+                        .corrupt_errors
+                        .push(format!("unreadable ops ledger entry: {e}"));
+                    continue;
+                }
+            };
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy().to_string();
+            if !name_str.ends_with(".json") {
+                continue;
+            }
+            let key = name_str.trim_end_matches(".json").to_string();
+            let rec = match self.load(&key) {
+                Ok(Some(r)) => r,
+                Ok(None) => continue,
+                Err(e) => {
+                    report.corrupt_errors.push(e.to_string());
+                    continue;
+                }
+            };
+
+            if !rec.state.is_unresolved_after_dispatch() {
+                continue;
+            }
+
+            // Reconcile only when authoritative postcondition evidence is available.
+            let can_reconcile_fs = rec.postcondition.is_some()
+                || (rec.tool == "write_file"
+                    && rec.target_path.is_some()
+                    && rec.expected_sha256.is_some());
+
+            if can_reconcile_fs {
+                match self.reconcile_filesystem_mutation(&rec.idempotency_key) {
+                    Ok(reconciled) if reconciled.state == OperationState::Resolved => {
+                        report.reconciled_keys.push(reconciled.idempotency_key);
+                    }
+                    Ok(reconciled) => {
+                        if let Some(p) = reconciled.target_path {
+                            report.blocked_paths.insert(p);
+                        }
+                        report.unresolved_keys.push(reconciled.idempotency_key);
+                    }
+                    Err(e) => {
+                        if let Some(p) = rec.target_path {
+                            report.blocked_paths.insert(p);
+                        }
+                        report.unresolved_keys.push(rec.idempotency_key);
+                        report.corrupt_errors.push(e.to_string());
+                    }
+                }
+            } else {
+                // Non-filesystem or unverifiable operations must NEVER be assumed successful.
+                if let Some(p) = rec.target_path {
+                    report.blocked_paths.insert(p);
+                }
+                report.unresolved_keys.push(rec.idempotency_key);
+            }
+        }
+        report
+    }
+
+    /// Atomically checks idempotency state, authorizes, and persists `DISPATCHED` under the
+    /// per-key mutex so simultaneous attempts for the same key cannot both dispatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn atomic_prepare_authorize_dispatch(
+        &self,
+        trace_id: &str,
+        task_id: &str,
+        logical_action_id: &str,
+        attempt_id: &str,
+        tool: &str,
+        args: &serde_json::Value,
+        target_path: Option<String>,
+        expected_sha256: Option<String>,
+        authorized: bool,
+    ) -> Result<DispatchDecision> {
+        let canonical_args = canonical_json_string(args)?;
+        let key = compute_idempotency_key(
+            trace_id,
+            task_id,
+            logical_action_id,
+            tool,
+            &canonical_args,
+        )?;
+        let key_mutex = self.lock_for_key(&key)?;
+        let _guard = key_mutex
+            .lock()
+            .map_err(|_| anyhow!("per-key operation lock poisoned for '{key}'"))?;
+
+        let decision = self.prepare_or_check(
+            trace_id,
+            task_id,
+            logical_action_id,
+            attempt_id,
+            tool,
+            args,
+            target_path,
+            expected_sha256,
+        )?;
+        match decision {
+            DispatchDecision::Proceed(mut rec) => {
+                if !authorized {
+                    return Err(anyhow!(
+                        "authorization denied for operation '{}' (never dispatched)",
+                        rec.idempotency_key
+                    ));
+                }
+                if rec.state == OperationState::Prepared {
+                    self.mark_authorized(&mut rec)?;
+                }
+                self.mark_dispatched(&mut rec)?;
+                Ok(DispatchDecision::Proceed(rec))
+            }
+            other => Ok(other),
+        }
+    }
+}
+
 pub struct Session<'a> {
     agent: &'a LocalSparkAgent,
     inference: InferenceSession,
@@ -1581,9 +2744,119 @@ pub struct Session<'a> {
     web_search_succeeded: bool,
     verified_search_sources: Vec<(String, String)>,
     seen_state_hashes: BTreeSet<String>,
+    logical_action_override: Option<String>,
+    operation_records: Vec<OperationRecord>,
+    goal_text: String,
+    routing_records: Vec<router::RoutingRecord>,
+    routing_telemetry_errors: Vec<String>,
 }
 
 impl<'a> Session<'a> {
+    pub fn routing_records(&self) -> &[router::RoutingRecord] {
+        &self.routing_records
+    }
+
+    pub fn routing_telemetry_errors(&self) -> &[String] {
+        &self.routing_telemetry_errors
+    }
+
+    fn persist_routing_record(&mut self, rec: &router::RoutingRecord) {
+        let root_opt = self
+            .agent
+            .routing_telemetry_root
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| self.agent.workspace_root.clone());
+        if let Some(root) = root_opt {
+            if let Err(err) = router::append_routing_record(&root, rec) {
+                self.routing_telemetry_errors
+                    .push(format!("routing_telemetry_write_failed: {err}"));
+            }
+        }
+    }
+
+    fn finalize_active_routing_record(
+        &mut self,
+        route_idx: Option<usize>,
+        verified_outcome: Option<bool>,
+    ) {
+        let Some(idx) = route_idx else {
+            return;
+        };
+        if idx >= self.routing_records.len() {
+            return;
+        }
+        let rec = {
+            let r = &mut self.routing_records[idx];
+            r.verified_outcome = verified_outcome;
+            r.clone()
+        };
+        if let (Some(backend_id), Some(model_id)) = (
+            rec.selected_backend.as_deref(),
+            rec.selected_model.as_deref(),
+        ) {
+            if let Ok(mut reg_guard) = self.agent.routing_registry.lock() {
+                if let Some(ref mut reg) = *reg_guard {
+                    if let Some(cap) = reg.get_mut(backend_id, model_id) {
+                        cap.record_observation(
+                            rec.observed_memory_bytes,
+                            rec.observed_latency_ms,
+                            rec.energy_wh,
+                            rec.verified_outcome,
+                            session_store::now_iso_utc(),
+                        );
+                    }
+                }
+            }
+        }
+        self.persist_routing_record(&rec);
+    }
+
+    /// Overrides the `logical_action_id` used for the next mutating tool call in this session.
+    /// Retries of the same logical operation should supply the same ID; distinct intentional
+    /// operations should supply distinct IDs.
+    pub fn set_logical_action_id(&mut self, id: impl Into<String>) {
+        self.logical_action_override = Some(id.into());
+    }
+
+    pub fn operation_records(&self) -> &[OperationRecord] {
+        &self.operation_records
+    }
+
+    /// Durably transitions `active_op` through `AUTHORIZED` -> `DISPATCHED` under the
+    /// per-key mutex BEFORE invoking any mutating tool.
+    fn persist_authorized_and_dispatched(
+        &self,
+        active_op: &mut Option<OperationRecord>,
+    ) -> Result<()> {
+        let Some(ref mut op) = active_op else {
+            return Ok(());
+        };
+        let Some(ledger) = self.agent.op_ledger() else {
+            return Ok(());
+        };
+        let key_mutex = ledger.lock_for_key(&op.idempotency_key)?;
+        let _guard = key_mutex
+            .lock()
+            .map_err(|_| anyhow!("per-key operation lock poisoned for '{}'", op.idempotency_key))?;
+        if op.state == OperationState::Prepared {
+            ledger.mark_authorized(op)?;
+        }
+        ledger.mark_dispatched(op)?;
+        #[cfg(test)]
+        if self
+            .agent
+            .inject_fail_after_dispatch
+            .swap(false, Ordering::SeqCst)
+        {
+            return Err(anyhow!(
+                "fault injection: interrupted after durable DISPATCHED before side effect"
+            ));
+        }
+        Ok(())
+    }
+
     /// Returns `Some(true/false)` if a confined verifier ran after the last mutation,
     /// or `None` when unverified (never silently coerced).
     pub fn verified(&self) -> Option<bool> {
@@ -1647,15 +2920,144 @@ impl<'a> Session<'a> {
                 ));
             }
 
-            let gen_result = self
-                .inference
-                .step(
-                    self.next_user_delta.clone(),
-                    self.agent.sampling.clone(),
-                    self.cancel.clone(),
-                    Duration::from_secs(60),
-                )
-                .await?;
+            let route_trace_id = self
+                .agent
+                .evr_cfg
+                .as_ref()
+                .map(|c| c.trace_id.clone())
+                .unwrap_or_else(|| "local-trace".to_string());
+            let route_task_id = self
+                .agent
+                .evr_cfg
+                .as_ref()
+                .map(|c| c.task_id.clone())
+                .unwrap_or_else(|| "local-task".to_string());
+
+            // Step 6F: Live deterministic task classification, resource admission, and model selection.
+            let mut active_route_idx: Option<usize> = None;
+            let mut selected_backend_for_step: Option<String> = None;
+            let maybe_decision = {
+                let reg_opt = self
+                    .agent
+                    .routing_registry
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
+                reg_opt.map(|reg| {
+                    let ctx_tok = self
+                        .agent
+                        .routing_context_tokens
+                        .lock()
+                        .ok()
+                        .and_then(|g| *g);
+                    let req = router::classify_task(
+                        &self.goal_text,
+                        &[router::Modality::Text],
+                        router::PrivacyClass::LocalOnly,
+                        ctx_tok,
+                        None,
+                        None,
+                    );
+                    let budget = self
+                        .agent
+                        .routing_budget
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or(router::ResourceBudget {
+                            available_memory_bytes: None,
+                            safety_reserve_bytes: 512 * 1024 * 1024,
+                            min_context_tokens: 512,
+                        });
+                    let weights = self
+                        .agent
+                        .routing_weights
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    router::select_backend(&reg, &req, &budget, &weights)
+                })
+            };
+
+            if let Some(decision) = maybe_decision {
+                let route_id = format!("{route_trace_id}_step_{step}");
+                let rec = router::RoutingRecord::from_decision(
+                    route_id,
+                    &route_trace_id,
+                    &route_task_id,
+                    &decision,
+                );
+                if !decision.admission_decision.is_admitted()
+                    || decision.selected_backend.is_none()
+                {
+                    let adm = decision.admission_decision.clone();
+                    self.routing_records.push(rec.clone());
+                    self.persist_routing_record(&rec);
+                    return Err(anyhow!(
+                        "Routing admission blocked dispatch: {adm:?}"
+                    ));
+                }
+                selected_backend_for_step = decision.selected_backend.clone();
+                let idx = self.routing_records.len();
+                self.routing_records.push(rec);
+                active_route_idx = Some(idx);
+            }
+
+            let step_start = std::time::Instant::now();
+            let gen_res = if let Some(ref bid) = selected_backend_for_step {
+                if let Some(alt_handle) = self.agent.routing_backend_handles.get(bid) {
+                    let alt_session = alt_handle.acquire_session().await?;
+                    alt_session
+                        .step(
+                            self.next_user_delta.clone(),
+                            self.agent.sampling.clone(),
+                            self.cancel.clone(),
+                            Duration::from_secs(60),
+                        )
+                        .await
+                } else {
+                    self.inference
+                        .step(
+                            self.next_user_delta.clone(),
+                            self.agent.sampling.clone(),
+                            self.cancel.clone(),
+                            Duration::from_secs(60),
+                        )
+                        .await
+                }
+            } else {
+                self.inference
+                    .step(
+                        self.next_user_delta.clone(),
+                        self.agent.sampling.clone(),
+                        self.cancel.clone(),
+                        Duration::from_secs(60),
+                    )
+                    .await
+            };
+            let observed_elapsed_ms = step_start.elapsed().as_secs_f64() * 1000.0;
+
+            let gen_result = match gen_res {
+                Ok(gr) => {
+                    if let Some(idx) = active_route_idx {
+                        if let Some(r) = self.routing_records.get_mut(idx) {
+                            r.observed_latency_ms = Some(observed_elapsed_ms);
+                            r.tokens_in = (gr.prompt_tokens > 0).then_some(gr.prompt_tokens as u64);
+                            r.tokens_out =
+                                (gr.generated_tokens > 0).then_some(gr.generated_tokens as u64);
+                        }
+                    }
+                    gr
+                }
+                Err(err) => {
+                    if let Some(idx) = active_route_idx {
+                        if let Some(r) = self.routing_records.get_mut(idx) {
+                            r.observed_latency_ms = Some(observed_elapsed_ms);
+                        }
+                    }
+                    self.finalize_active_routing_record(active_route_idx, None);
+                    return Err(err);
+                }
+            };
 
             if gen_result.prompt_tokens > 0 {
                 self.last_prompt_tokens = Some(gen_result.prompt_tokens);
@@ -1666,6 +3068,7 @@ impl<'a> Session<'a> {
             self.last_finish_reason = Some(format!("{:?}", gen_result.stop_reason));
 
             if gen_result.stop_reason == StopReason::Cancelled {
+                self.finalize_active_routing_record(active_route_idx, None);
                 return Ok(AgentOutcome::Cancelled);
             }
 
@@ -1719,9 +3122,11 @@ impl<'a> Session<'a> {
                     );
                     let verified_answer =
                         enforce_mutation_truthfulness(&search_checked, &self.mutation_records);
+                    self.finalize_active_routing_record(active_route_idx, self.verified());
                     return Ok(AgentOutcome::Success(verified_answer));
                 }
                 AgentDecision::AskUser(question) => {
+                    self.finalize_active_routing_record(active_route_idx, None);
                     return Ok(AgentOutcome::NeedsClarification(question));
                 }
                 AgentDecision::Call(tool_call) => {
@@ -1784,6 +3189,177 @@ impl<'a> Session<'a> {
                         result_sha256: None,
                         error: None,
                     });
+
+                    // Step 3: Live OperationLedger gate for mutating tools only (read-only tools bypass).
+                    let mut active_op: Option<OperationRecord> = None;
+                    let op_trace_id = self
+                        .agent
+                        .evr_cfg
+                        .as_ref()
+                        .map(|c| c.trace_id.clone())
+                        .unwrap_or_else(|| "local-trace".to_string());
+                    let op_task_id = self
+                        .agent
+                        .evr_cfg
+                        .as_ref()
+                        .map(|c| c.task_id.clone())
+                        .unwrap_or_else(|| "local-task".to_string());
+                    let op_logical_id = if is_mutating_tool {
+                        self.logical_action_override
+                            .take()
+                            .unwrap_or_else(|| format!("step-{step}-{}", tool_call.name))
+                    } else {
+                        String::new()
+                    };
+                    let op_postcondition = if is_mutating_tool {
+                        PathSandbox::new(&ws_root).ok().and_then(|sb| {
+                            build_mutation_postcondition(&sb, &tool_call.name, &tool_call.arguments)
+                        })
+                    } else {
+                        None
+                    };
+                    let op_expected_sha = op_postcondition
+                        .as_ref()
+                        .and_then(|pc| pc.expected_sha256().map(str::to_string));
+
+                    if is_mutating_tool {
+                        if let Some(ledger) = self.agent.op_ledger() {
+                            let recovery = self.agent.startup_recovery_report();
+                            if !recovery.corrupt_errors.is_empty() {
+                                let msg = format!(
+                                    "Integrity failure in operation ledger (fail-closed): {}",
+                                    recovery.corrupt_errors.join("; ")
+                                );
+                                if let Some(mut rec) = mutation_rec.take() {
+                                    rec.denied = true;
+                                    rec.error = Some(msg.clone());
+                                    self.mutation_records.push(rec);
+                                }
+                                self.set_tool_observation(&tool_call_id, &tool_call.name, &msg);
+                                continue;
+                            }
+                            if let Some(ref rel) = raw_target_path {
+                                if recovery.blocked_paths.contains(rel) {
+                                    let msg = format!(
+                                        "Execution blocked pending reconciliation of unresolved operation affecting '{rel}'"
+                                    );
+                                    if let Some(mut rec) = mutation_rec.take() {
+                                        rec.denied = true;
+                                        rec.error = Some(msg.clone());
+                                        self.mutation_records.push(rec);
+                                    }
+                                    self.set_tool_observation(&tool_call_id, &tool_call.name, &msg);
+                                    continue;
+                                }
+                            }
+
+                            match ledger.prepare_or_check(
+                                &op_trace_id,
+                                &op_task_id,
+                                &op_logical_id,
+                                &tool_call_id,
+                                &tool_call.name,
+                                &tool_call.arguments,
+                                raw_target_path.clone(),
+                                op_expected_sha.clone(),
+                            ) {
+                                Ok(DispatchDecision::Proceed(mut rec)) => {
+                                    if let Some(pc) = op_postcondition.clone() {
+                                        if let Err(err) = ledger.set_postcondition(&mut rec, pc) {
+                                            let msg = format!(
+                                                "Integrity failure persisting postcondition (fail-closed): {err}"
+                                            );
+                                            if let Some(mut mrec) = mutation_rec.take() {
+                                                mrec.denied = true;
+                                                mrec.error = Some(msg.clone());
+                                                self.mutation_records.push(mrec);
+                                            }
+                                            self.set_tool_observation(
+                                                &tool_call_id,
+                                                &tool_call.name,
+                                                &msg,
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                    active_op = Some(rec);
+                                }
+                                Ok(DispatchDecision::ReturnCached(rec)) => {
+                                    let cached_msg = rec
+                                        .observed_outcome
+                                        .clone()
+                                        .unwrap_or_else(|| "cached_success".to_string());
+                                    let cached_sha = rec
+                                        .evidence_refs
+                                        .iter()
+                                        .find_map(|e| e.strip_prefix("sha256:").map(str::to_string));
+                                    if let Some(mut mrec) = mutation_rec.take() {
+                                        mrec.completed = true;
+                                        mrec.result_sha256 = cached_sha;
+                                        self.mutation_records.push(mrec);
+                                    }
+                                    self.operation_records.push(rec);
+                                    self.set_tool_observation(
+                                        &tool_call_id,
+                                        &tool_call.name,
+                                        &format!("Cached outcome (idempotent retry): {cached_msg}"),
+                                    );
+                                    continue;
+                                }
+                                Ok(DispatchDecision::BlockPendingReconciliation {
+                                    record,
+                                    reason,
+                                }) => {
+                                    if let Some(mut mrec) = mutation_rec.take() {
+                                        mrec.denied = true;
+                                        mrec.error = Some(reason.clone());
+                                        self.mutation_records.push(mrec);
+                                    }
+                                    self.operation_records.push(record);
+                                    self.set_tool_observation(
+                                        &tool_call_id,
+                                        &tool_call.name,
+                                        &reason,
+                                    );
+                                    continue;
+                                }
+                                Ok(DispatchDecision::FailedPreviously(record)) => {
+                                    let reason = format!(
+                                        "Operation '{}' failed previously ({}); use a new logical_action_id for intentional retry",
+                                        record.idempotency_key,
+                                        record
+                                            .observed_outcome
+                                            .as_deref()
+                                            .unwrap_or("unknown")
+                                    );
+                                    if let Some(mut mrec) = mutation_rec.take() {
+                                        mrec.failed = true;
+                                        mrec.error = Some(reason.clone());
+                                        self.mutation_records.push(mrec);
+                                    }
+                                    self.operation_records.push(record);
+                                    self.set_tool_observation(
+                                        &tool_call_id,
+                                        &tool_call.name,
+                                        &reason,
+                                    );
+                                    continue;
+                                }
+                                Err(err) => {
+                                    let msg = format!(
+                                        "Integrity failure preparing operation record (fail-closed): {err}"
+                                    );
+                                    if let Some(mut mrec) = mutation_rec.take() {
+                                        mrec.denied = true;
+                                        mrec.error = Some(msg.clone());
+                                        self.mutation_records.push(mrec);
+                                    }
+                                    self.set_tool_observation(&tool_call_id, &tool_call.name, &msg);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
 
                     if let Some(cfg) = &self.agent.evr_cfg {
                         evr_engine::EvrUniversalEngine::publish_event(
@@ -2043,6 +3619,7 @@ impl<'a> Session<'a> {
                                         if let Some(ref mut rec) = mutation_rec {
                                             rec.started = true;
                                         }
+                                        self.persist_authorized_and_dispatched(&mut active_op)?;
                                         match custom_tools::parse_run_custom_tool_args(
                                             tool_call.arguments.clone(),
                                         ) {
@@ -2102,6 +3679,9 @@ impl<'a> Session<'a> {
                                         if let Some(ref mut rec) = mutation_rec {
                                             rec.started = true;
                                         }
+                                        if is_mutating_tool {
+                                            self.persist_authorized_and_dispatched(&mut active_op)?;
+                                        }
                                         match tool.execute(tool_call.arguments.clone()).await {
                                             Ok(res) => {
                                                 exec_ok = Some(true);
@@ -2123,6 +3703,9 @@ impl<'a> Session<'a> {
                                 if let Some(ref mut rec) = mutation_rec {
                                     rec.started = true;
                                 }
+                                if is_mutating_tool {
+                                    self.persist_authorized_and_dispatched(&mut active_op)?;
+                                }
                                 match tool.execute(tool_call.arguments.clone()).await {
                                     Ok(res) => {
                                         exec_ok = Some(true);
@@ -2142,7 +3725,42 @@ impl<'a> Session<'a> {
                     };
 
                     if let Some(mut rec) = mutation_rec.take() {
-                        if exec_ok == Some(true) {
+                        // Step 4: Verify postcondition using the SAME contract as startup recovery.
+                        // Never trust tool stdout/success string alone.
+                        let verification: Option<VerificationOutcome> = if exec_ok == Some(true) {
+                            active_op
+                                .as_ref()
+                                .and_then(|op| op.postcondition.as_ref())
+                                .map(|pc| match PathSandbox::new(&ws_root) {
+                                    Ok(sb) => verify_mutation_postcondition(&sb, pc),
+                                    Err(err) => VerificationOutcome::Unknown {
+                                        reason: format!("sandbox_open_failed: {err}"),
+                                    },
+                                })
+                        } else {
+                            None
+                        };
+
+                        if let Some(ref vo) = verification {
+                            self.last_verifier_outcome = vo.as_opt_bool();
+                            self.last_verifier_name =
+                                Some(format!("postcondition:{}", tool_call.name));
+                            match vo {
+                                VerificationOutcome::Verified { evidence } => {
+                                    rec.completed = true;
+                                    rec.result_sha256 = evidence
+                                        .iter()
+                                        .find_map(|e| e.observed_sha256.clone());
+                                }
+                                VerificationOutcome::Failed { reason, .. } => {
+                                    rec.failed = true;
+                                    rec.error = Some(reason.clone());
+                                }
+                                VerificationOutcome::Unknown { reason } => {
+                                    rec.error = Some(reason.clone());
+                                }
+                            }
+                        } else if exec_ok == Some(true) {
                             rec.completed = true;
                             if let Some(ref rel) = rec.target_path {
                                 if let Ok(sb) = PathSandbox::new(&ws_root) {
@@ -2157,6 +3775,67 @@ impl<'a> Session<'a> {
                         } else {
                             rec.failed = true;
                             rec.error = Some(observation.clone());
+                        }
+
+                        if let Some(mut op) = active_op.take() {
+                            if let Some(ledger) = self.agent.op_ledger() {
+                                if op.dispatched && op.state == OperationState::Dispatched {
+                                    let res = if let Some(ref vo) = verification {
+                                        op.verified = vo.as_opt_bool();
+                                        match vo {
+                                            VerificationOutcome::Verified { .. } => ledger
+                                                .mark_succeeded(
+                                                    &mut op,
+                                                    observation.clone(),
+                                                    vo.evidence_refs(),
+                                                ),
+                                            VerificationOutcome::Failed { reason, .. } => {
+                                                op.evidence_refs = vo.evidence_refs();
+                                                ledger.mark_failed(&mut op, reason.clone())
+                                            }
+                                            VerificationOutcome::Unknown { reason } => ledger
+                                                .mark_unknown_outcome(&mut op, reason.clone()),
+                                        }
+                                    } else if exec_ok == Some(true) {
+                                        ledger.mark_succeeded(
+                                            &mut op,
+                                            observation.clone(),
+                                            rec.result_sha256
+                                                .as_ref()
+                                                .map(|s| vec![format!("sha256:{s}")])
+                                                .unwrap_or_default(),
+                                        )
+                                    } else if exec_ok.is_none() {
+                                        op.verified = None;
+                                        ledger.mark_unknown_outcome(
+                                            &mut op,
+                                            "uncertain_tool_outcome".to_string(),
+                                        )
+                                    } else {
+                                        let lower = observation.to_ascii_lowercase();
+                                        if lower.contains("timed out")
+                                            || lower.contains("timeout")
+                                            || lower.contains("interrupted")
+                                        {
+                                            op.verified = None;
+                                            ledger.mark_unknown_outcome(
+                                                &mut op,
+                                                observation.clone(),
+                                            )
+                                        } else {
+                                            op.verified = Some(false);
+                                            ledger.mark_failed(&mut op, observation.clone())
+                                        }
+                                    };
+                                    if let Err(err) = res {
+                                        rec.failed = true;
+                                        rec.error = Some(format!(
+                                            "failed to persist terminal op outcome: {err}"
+                                        ));
+                                    }
+                                }
+                            }
+                            self.operation_records.push(op);
                         }
                         self.mutation_records.push(rec);
                     }
@@ -2223,6 +3902,7 @@ impl<'a> Session<'a> {
                         }
                     }
 
+                    self.finalize_active_routing_record(active_route_idx, self.verified());
                     self.set_tool_observation(&tool_call_id, &tool_call.name, &observation);
                 }
             }
@@ -2626,76 +4306,137 @@ fn build_agent_for_config(
     Ok((agent, worker))
 }
 
+fn render_box_frame(title: &str, rows: &[String]) -> String {
+    let term_cols = ui::terminal_size().0.max(32);
+    // Keep inner width bounded to the active terminal (max 88 cols for clean readability).
+    let box_width = term_cols.clamp(32, 88);
+    let inner_width = box_width.saturating_sub(4); // "│ " + content + " │"
+
+    let title_part = format!("─ {} ", ui::clip_display_width(title, inner_width.saturating_sub(2)));
+    let fill_cols = box_width
+        .saturating_sub(2)
+        .saturating_sub(ui::display_width(&title_part));
+    let top = format!("╭{title_part}{}╮", "─".repeat(fill_cols));
+    let bottom = format!("╰{}╯", "─".repeat(box_width.saturating_sub(2)));
+
+    let mut lines = Vec::with_capacity(rows.len() + 2);
+    lines.push(top);
+    for row in rows {
+        let clipped = ui::clip_display_width(row, inner_width);
+        let pad = inner_width.saturating_sub(ui::display_width(&clipped));
+        lines.push(format!("│ {clipped}{} │", " ".repeat(pad)));
+    }
+    lines.push(bottom);
+    lines.join("\n")
+}
+
 fn format_spark_header(
     workspace: &Path,
     cfg: &evr_engine::EvrUniversalConfig,
     context: &str,
 ) -> String {
-    let path = workspace.display().to_string();
-    let short_path = if path.chars().count() > 52 {
-        format!(
-            "…{}",
-            path.chars()
-                .rev()
-                .take(51)
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect::<String>()
-        )
-    } else {
-        path
-    };
-    format!(
-        "╭─ ⚡ LOCAL SPARK / RUST FORGE ───────────────────────────────────────────╮\n\
-         │  MODEL     {:<22} SERVER {:<27} │\n\
-         │  WORKSPACE {:<57} │\n\
-         │  ● READY   {:<57} │\n\
-         ╰────────────────────────────────────────────────────────────────────────╯",
-        cfg.model,
-        cfg.base_url
-            .trim_start_matches("http://")
-            .trim_start_matches("https://"),
-        short_path,
-        context
-    )
+    let endpoint = cfg
+        .base_url
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    let rows = vec![
+        format!("MODEL     {}", cfg.model),
+        format!("GATEWAY   {endpoint}"),
+        format!("WORKSPACE {}", workspace.display()),
+        format!("READY     {context}"),
+    ];
+    render_box_frame("SPARK // FORGE", &rows)
 }
 
 fn format_spark_help() -> String {
-    [
-        "╭─ SPARK // COMMANDS ────────────────────────────────────────────────────╮",
-        "│  /help          show commands        /models        list models        │",
-        "│  /model <id>    safe model switch    /status        live telemetry     │",
-        "│  /health        EVR health check     /usage         token & speed      │",
-        "│  /trace         trace & replay URL   /config        active config      │",
-        "│  /history       transcript & inputs  /history clear clear input hist   │",
-        "│  /session       active session info  /sessions      list saved JSONLs  │",
-        "│  /session load  restore session ID   /export        export md|jsonl    │",
-        "│  /search <q>    deterministic search /search save   attach last search │",
-        "│  /analyze       read-only proposals  /tools         custom tool studio │",
-        "│  /capabilities  capability manifest  /vault-analyze Obsidian read-only│",
-        "│  /context       token budget & FTS5  /memory        project/task mem   │",
-        "│  /debug         toggle debug/trace   /clear         clear visible view │",
-        "│  /cancel        cancel active job    /dock          Fixed/Compact/Hide │",
-        "│  /rules         RuleCore policy      /router        0-LLM if cascade   │",
-        "│  /skills        on-demand micro-skills                                 │",
-        "│  /probe         prompt-free probe    /quit          close spark        │",
-        "╰────────────────────────────────────────────────────────────────────────╯",
-    ]
-    .join("\n")
+    let entries: &[(&str, &str)] = &[
+        ("/help", "show commands"),
+        ("/models", "list models"),
+        ("/model <id>", "safe model switch"),
+        ("/status", "live telemetry"),
+        ("/health", "EVR health check"),
+        ("/usage", "token & speed"),
+        ("/trace", "trace & replay URL"),
+        ("/config", "active config"),
+        ("/history", "transcript & inputs"),
+        ("/history clear", "clear input hist"),
+        ("/session", "active session info"),
+        ("/sessions", "list saved JSONLs"),
+        ("/session load", "restore session ID"),
+        ("/export", "export md|jsonl"),
+        ("/search <q>", "deterministic search"),
+        ("/search save", "attach last search"),
+        ("/analyze", "read-only proposals"),
+        ("/tools", "custom tool studio"),
+        ("/capabilities", "capability manifest"),
+        ("/vault-analyze", "Obsidian read-only"),
+        ("/context", "token budget & FTS5"),
+        ("/memory", "project/task mem"),
+        ("/debug", "toggle debug/trace"),
+        ("/clear", "clear visible view"),
+        ("/cancel", "cancel active job"),
+        ("/dock", "Fixed/Compact/Hide"),
+        ("/rules", "RuleCore policy"),
+        ("/router", "0-LLM if cascade"),
+        ("/skills", "on-demand micro-skills"),
+        ("/probe", "prompt-free probe"),
+        ("/quit", "close spark"),
+    ];
+    let term_cols = ui::terminal_size().0;
+    let rows: Vec<String> = if term_cols >= 74 {
+        entries
+            .chunks(2)
+            .map(|pair| {
+                if pair.len() == 2 {
+                    format!(
+                        "{:<14} {:<20}  {:<14} {}",
+                        pair[0].0, pair[0].1, pair[1].0, pair[1].1
+                    )
+                } else {
+                    format!("{:<14} {}", pair[0].0, pair[0].1)
+                }
+            })
+            .collect()
+    } else {
+        entries
+            .iter()
+            .map(|(cmd, desc)| format!("{:<14} {desc}", cmd))
+            .collect()
+    };
+    render_box_frame("SPARK // FORGE", &rows)
 }
 
-fn format_spark_response(answer: &str, trace_id: &str, debug_mode: bool) -> String {
+fn format_spark_response_lines(answer: &str, trace_id: &str, debug_mode: bool) -> Vec<String> {
     let rendered = ui::render_final_answer(answer, trace_id, debug_mode);
+    let content_cols = ui::terminal_size().0.saturating_sub(2).max(16);
     if ui::no_color_enabled() {
-        format!("spark\n{rendered}")
-    } else {
-        let mut out = String::from("\x1b[38;5;242m╭─ spark\x1b[0m\n");
-        for line in rendered.lines() {
-            out.push_str(&format!("\x1b[38;5;240m│\x1b[0m {line}\n"));
+        let mut lines = vec!["SPARK // FORGE".to_string()];
+        for raw_line in rendered.lines() {
+            lines.extend(ui::wrap_plain_display_width(raw_line, content_cols));
         }
-        out.push_str("\x1b[38;5;242m╰─\x1b[0m");
-        out
+        lines
+    } else {
+        let mut lines = vec!["\x1b[38;5;242m╭─ SPARK // FORGE\x1b[0m".to_string()];
+        for raw_line in rendered.lines() {
+            for wrapped in ui::wrap_plain_display_width(raw_line, content_cols) {
+                lines.push(format!("\x1b[38;5;240m│\x1b[0m {wrapped}"));
+            }
+        }
+        lines.push("\x1b[38;5;242m╰─\x1b[0m".to_string());
+        lines
+    }
+}
+
+/// Emits a framed response incrementally line-by-line so wrapped continuations keep their prefix
+/// and the alt-screen viewport paints progressively without blocking sleeps.
+fn emit_spark_response_incremental<F: Fn(&str)>(
+    emit: F,
+    answer: &str,
+    trace_id: &str,
+    debug_mode: bool,
+) {
+    for line in format_spark_response_lines(answer, trace_id, debug_mode) {
+        emit(&line);
     }
 }
 
@@ -2946,6 +4687,7 @@ async fn main() -> Result<()> {
         initial_snap,
     )));
     agent.set_viewport(Some(viewport.clone()));
+    ui::register_active_viewport(viewport.clone());
 
     let ui_out = |text: &str| {
         if let Ok(mut vp) = viewport.lock() {
@@ -3952,7 +5694,7 @@ async fn main() -> Result<()> {
                     tools: recorded_tools,
                 });
                 ui_event(&format!("{job_id} completed"));
-                ui_out(&format_spark_response(&ans, &evr_cfg.trace_id, debug_mode));
+                emit_spark_response_incremental(ui_out, &ans, &evr_cfg.trace_id, debug_mode);
             }
             Ok(AgentOutcome::Cancelled) => {
                 controller.mark_failed(&job_id, "cancelled");
@@ -4000,6 +5742,7 @@ async fn main() -> Result<()> {
         }
     }
     rail_stop.store(true, Ordering::Relaxed);
+    ui::clear_active_viewport();
     line_editor::restore_terminal_state();
     Ok(())
 }
@@ -5728,6 +7471,2182 @@ mod tests {
             err.to_string().contains("Loop breaker triggered"),
             "unexpected error: {err}"
         );
+        Ok(())
+    }
+
+    // ==========================================
+    // Step 2: Idempotency & UNKNOWN_OUTCOME Acceptance Tests (1..=10)
+    // ==========================================
+
+    #[test]
+    fn test_idempotency_1_same_logical_operation_retry_no_duplicate_mutation() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let sandbox = Arc::new(PathSandbox::new(ws.path())?);
+        let ledger = OperationLedger::open(sandbox.clone());
+        let args = serde_json::json!({"content": "hello", "path": "notes/a.txt"});
+        let reordered_args = serde_json::json!({"path": "notes/a.txt", "content": "hello"});
+
+        let mut mutations = 0usize;
+        let first = ledger.prepare_or_check(
+            "trace-1",
+            "task-1",
+            "logic-1",
+            "attempt-1",
+            "write_file",
+            &args,
+            Some("notes/a.txt".into()),
+            Some(sandbox_cmd::sha256_hex(b"hello")),
+        )?;
+        let mut rec = match first {
+            DispatchDecision::Proceed(r) => r,
+            other => panic!("expected Proceed, got {other:?}"),
+        };
+        ledger.mark_authorized(&mut rec)?;
+        ledger.mark_dispatched(&mut rec)?;
+        sandbox.write_atomic("notes/a.txt", b"hello")?;
+        mutations += 1;
+        ledger.mark_succeeded(
+            &mut rec,
+            "ok".into(),
+            vec![format!("sha256:{}", sandbox_cmd::sha256_hex(b"hello"))],
+        )?;
+
+        // Retry same logical op with new attempt_id and reordered JSON keys -> cached, no duplicate mutation.
+        let retry = ledger.prepare_or_check(
+            "trace-1",
+            "task-1",
+            "logic-1",
+            "attempt-2",
+            "write_file",
+            &reordered_args,
+            Some("notes/a.txt".into()),
+            Some(sandbox_cmd::sha256_hex(b"hello")),
+        )?;
+        match retry {
+            DispatchDecision::ReturnCached(r) => {
+                assert_eq!(r.idempotency_key, rec.idempotency_key);
+                assert_eq!(r.state, OperationState::Succeeded);
+                assert_eq!(r.observed_outcome.as_deref(), Some("ok"));
+            }
+            other => panic!("expected ReturnCached, got {other:?}"),
+        }
+        assert_eq!(mutations, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_idempotency_2_new_logical_operation_identical_args_allowed() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let sandbox = Arc::new(PathSandbox::new(ws.path())?);
+        let ledger = OperationLedger::open(sandbox);
+        let args = serde_json::json!({"path": "log.txt", "content": "tick"});
+
+        let mut rec1 = match ledger.prepare_or_check(
+            "trace-1",
+            "task-1",
+            "logic-1",
+            "attempt-1",
+            "write_file",
+            &args,
+            Some("log.txt".into()),
+            None,
+        )? {
+            DispatchDecision::Proceed(r) => r,
+            other => panic!("expected Proceed, got {other:?}"),
+        };
+        ledger.mark_authorized(&mut rec1)?;
+        ledger.mark_dispatched(&mut rec1)?;
+        ledger.mark_succeeded(&mut rec1, "ok1".into(), vec![])?;
+
+        let rec2 = match ledger.prepare_or_check(
+            "trace-1",
+            "task-1",
+            "logic-2",
+            "attempt-2",
+            "write_file",
+            &args,
+            Some("log.txt".into()),
+            None,
+        )? {
+            DispatchDecision::Proceed(r) => r,
+            other => panic!("expected Proceed for distinct logical_action_id, got {other:?}"),
+        };
+        assert_ne!(rec1.idempotency_key, rec2.idempotency_key);
+        Ok(())
+    }
+
+    #[test]
+    fn test_idempotency_3_timeout_after_dispatch_marks_unknown_outcome() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let sandbox = Arc::new(PathSandbox::new(ws.path())?);
+        let ledger = OperationLedger::open(sandbox);
+        let args = serde_json::json!({"path": "out.txt", "content": "data"});
+
+        let mut rec = match ledger.prepare_or_check(
+            "trace-1",
+            "task-1",
+            "logic-timeout",
+            "attempt-1",
+            "write_file",
+            &args,
+            Some("out.txt".into()),
+            Some(sandbox_cmd::sha256_hex(b"data")),
+        )? {
+            DispatchDecision::Proceed(r) => r,
+            other => panic!("expected Proceed, got {other:?}"),
+        };
+        ledger.mark_authorized(&mut rec)?;
+        ledger.mark_dispatched(&mut rec)?;
+        ledger.mark_unknown_outcome(&mut rec, "timeout_after_dispatch".into())?;
+
+        let loaded = ledger.load(&rec.idempotency_key)?.unwrap();
+        assert_eq!(loaded.state, OperationState::UnknownOutcome);
+        assert!(loaded.dispatched);
+        assert_eq!(loaded.reconciliation_status.as_deref(), Some("pending"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_idempotency_4_timeout_before_dispatch_allows_safe_retry() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let sandbox = Arc::new(PathSandbox::new(ws.path())?);
+        let ledger = OperationLedger::open(sandbox);
+        let args = serde_json::json!({"path": "out.txt", "content": "data"});
+
+        let mut rec = match ledger.prepare_or_check(
+            "trace-1",
+            "task-1",
+            "logic-pre-dispatch",
+            "attempt-1",
+            "write_file",
+            &args,
+            Some("out.txt".into()),
+            None,
+        )? {
+            DispatchDecision::Proceed(r) => r,
+            other => panic!("expected Proceed, got {other:?}"),
+        };
+        ledger.mark_authorized(&mut rec)?;
+        // Simulated timeout BEFORE mark_dispatched: dispatched remains false.
+        assert!(!rec.dispatched);
+
+        let retry = ledger.prepare_or_check(
+            "trace-1",
+            "task-1",
+            "logic-pre-dispatch",
+            "attempt-2",
+            "write_file",
+            &args,
+            Some("out.txt".into()),
+            None,
+        )?;
+        match retry {
+            DispatchDecision::Proceed(r) => {
+                assert_eq!(r.attempt_id, "attempt-2");
+                assert_eq!(r.state, OperationState::Authorized);
+                assert!(!r.dispatched);
+            }
+            other => panic!("expected safe retry Proceed before dispatch, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_idempotency_5_unknown_outcome_retry_blocked_pending_reconciliation() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let sandbox = Arc::new(PathSandbox::new(ws.path())?);
+        let ledger = OperationLedger::open(sandbox);
+        let args = serde_json::json!({"path": "out.txt", "content": "data"});
+
+        let mut rec = match ledger.prepare_or_check(
+            "trace-1",
+            "task-1",
+            "logic-block",
+            "attempt-1",
+            "write_file",
+            &args,
+            Some("out.txt".into()),
+            None,
+        )? {
+            DispatchDecision::Proceed(r) => r,
+            other => panic!("expected Proceed, got {other:?}"),
+        };
+        ledger.mark_authorized(&mut rec)?;
+        ledger.mark_dispatched(&mut rec)?;
+        ledger.mark_unknown_outcome(&mut rec, "timeout_after_dispatch".into())?;
+
+        let retry = ledger.prepare_or_check(
+            "trace-1",
+            "task-1",
+            "logic-block",
+            "attempt-2",
+            "write_file",
+            &args,
+            Some("out.txt".into()),
+            None,
+        )?;
+        match retry {
+            DispatchDecision::BlockPendingReconciliation { record, reason } => {
+                assert_eq!(record.state, OperationState::UnknownOutcome);
+                assert!(reason.contains("blocked pending reconciliation"));
+            }
+            other => panic!("expected BlockPendingReconciliation, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_idempotency_6_reconciliation_confirms_completion_returns_existing_result() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let sandbox = Arc::new(PathSandbox::new(ws.path())?);
+        let ledger = OperationLedger::open(sandbox.clone());
+        let expected_sha = sandbox_cmd::sha256_hex(b"committed");
+        let args = serde_json::json!({"path": "state.txt", "content": "committed"});
+
+        let mut rec = match ledger.prepare_or_check(
+            "trace-1",
+            "task-1",
+            "logic-reconcile-ok",
+            "attempt-1",
+            "write_file",
+            &args,
+            Some("state.txt".into()),
+            Some(expected_sha.clone()),
+        )? {
+            DispatchDecision::Proceed(r) => r,
+            other => panic!("expected Proceed, got {other:?}"),
+        };
+        ledger.mark_authorized(&mut rec)?;
+        ledger.mark_dispatched(&mut rec)?;
+        // Side effect landed on disk, then caller timed out before seeing ack.
+        sandbox.write_atomic("state.txt", b"committed")?;
+        ledger.mark_unknown_outcome(&mut rec, "ack_lost".into())?;
+
+        let reconciled = ledger.reconcile_filesystem_mutation(&rec.idempotency_key)?;
+        assert_eq!(reconciled.state, OperationState::Resolved);
+        assert_eq!(reconciled.reconciliation_status.as_deref(), Some("confirmed"));
+        assert!(reconciled
+            .evidence_refs
+            .iter()
+            .any(|e| e == &format!("sha256:{expected_sha}")));
+
+        // Subsequent retry returns existing confirmed result.
+        match ledger.prepare_or_check(
+            "trace-1",
+            "task-1",
+            "logic-reconcile-ok",
+            "attempt-2",
+            "write_file",
+            &args,
+            Some("state.txt".into()),
+            Some(expected_sha),
+        )? {
+            DispatchDecision::ReturnCached(r) => assert_eq!(r.state, OperationState::Resolved),
+            other => panic!("expected ReturnCached after reconciliation, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_idempotency_7_reconciliation_unresolved_stays_unknown_and_escalates() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let sandbox = Arc::new(PathSandbox::new(ws.path())?);
+        let ledger = OperationLedger::open(sandbox);
+        let expected_sha = sandbox_cmd::sha256_hex(b"expected");
+        let args = serde_json::json!({"path": "missing.txt", "content": "expected"});
+
+        let mut rec = match ledger.prepare_or_check(
+            "trace-1",
+            "task-1",
+            "logic-reconcile-miss",
+            "attempt-1",
+            "write_file",
+            &args,
+            Some("missing.txt".into()),
+            Some(expected_sha),
+        )? {
+            DispatchDecision::Proceed(r) => r,
+            other => panic!("expected Proceed, got {other:?}"),
+        };
+        ledger.mark_authorized(&mut rec)?;
+        ledger.mark_dispatched(&mut rec)?;
+        ledger.mark_unknown_outcome(&mut rec, "ack_lost".into())?;
+
+        let reconciled = ledger.reconcile_filesystem_mutation(&rec.idempotency_key)?;
+        assert_eq!(reconciled.state, OperationState::Escalate);
+        assert_eq!(
+            reconciled.reconciliation_status.as_deref(),
+            Some("unresolved")
+        );
+        assert!(reconciled.state.is_unresolved_after_dispatch());
+        Ok(())
+    }
+
+    #[test]
+    fn test_idempotency_8_crash_after_dispatch_recovery_discovers_unresolved() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let sandbox = Arc::new(PathSandbox::new(ws.path())?);
+        let ledger1 = OperationLedger::open(sandbox.clone());
+        let args = serde_json::json!({"path": "crash.txt", "content": "x"});
+
+        let mut rec = match ledger1.prepare_or_check(
+            "trace-crash",
+            "task-crash",
+            "logic-crash",
+            "attempt-1",
+            "write_file",
+            &args,
+            Some("crash.txt".into()),
+            None,
+        )? {
+            DispatchDecision::Proceed(r) => r,
+            other => panic!("expected Proceed, got {other:?}"),
+        };
+        ledger1.mark_authorized(&mut rec)?;
+        ledger1.mark_dispatched(&mut rec)?;
+        drop(ledger1);
+
+        // Fresh ledger after simulated process restart discovers the in-flight operation.
+        let ledger2 = OperationLedger::open(sandbox);
+        let unresolved = ledger2.scan_unresolved()?;
+        assert_eq!(unresolved.len(), 1);
+        assert_eq!(unresolved[0].idempotency_key, rec.idempotency_key);
+        assert_eq!(unresolved[0].state, OperationState::Dispatched);
+        Ok(())
+    }
+
+    #[test]
+    fn test_idempotency_9_malformed_or_conflicting_record_fails_closed() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let sandbox = Arc::new(PathSandbox::new(ws.path())?);
+        let ledger = OperationLedger::open(sandbox.clone());
+        let args = serde_json::json!({"path": "a.txt", "content": "1"});
+        let key = compute_idempotency_key(
+            "trace-1",
+            "task-1",
+            "logic-corrupt",
+            "write_file",
+            &canonical_json_string(&args)?,
+        )?;
+
+        // Malformed JSON must fail closed.
+        sandbox.write_atomic(&format!(".spark/ops/{key}.json"), b"{not-json")?;
+        assert!(ledger
+            .prepare_or_check(
+                "trace-1",
+                "task-1",
+                "logic-corrupt",
+                "attempt-1",
+                "write_file",
+                &args,
+                None,
+                None,
+            )
+            .is_err());
+
+        // Conflicting tool/args record with same key must fail closed.
+        let bad_rec = OperationRecord {
+            schema_version: OP_RECORD_SCHEMA_VERSION.to_string(),
+            idempotency_key: key.clone(),
+            trace_id: "trace-1".to_string(),
+            task_id: "task-1".to_string(),
+            logical_action_id: "logic-corrupt".to_string(),
+            attempt_id: "attempt-1".to_string(),
+            tool: "delete_file".to_string(),
+            args_sha256: sandbox_cmd::sha256_hex(b"different"),
+            state: OperationState::Prepared,
+            authorized: false,
+            dispatched: false,
+            started_at_ms: None,
+            completed_at_ms: None,
+            observed_outcome: None,
+            reconciliation_status: None,
+            evidence_refs: Vec::new(),
+            target_path: None,
+            expected_sha256: None,
+            postcondition: None,
+            verified: None,
+        };
+        ledger.persist(&bad_rec)?;
+        assert!(ledger
+            .prepare_or_check(
+                "trace-1",
+                "task-1",
+                "logic-corrupt",
+                "attempt-2",
+                "write_file",
+                &args,
+                None,
+                None,
+            )
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_idempotency_10_unauthorized_mutation_never_dispatched() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let sandbox = Arc::new(PathSandbox::new(ws.path())?);
+        let ledger = OperationLedger::open(sandbox);
+        let args = serde_json::json!({"path": "secret.txt", "content": "no"});
+
+        let mut rec = match ledger.prepare_or_check(
+            "trace-1",
+            "task-1",
+            "logic-unauth",
+            "attempt-1",
+            "write_file",
+            &args,
+            Some("secret.txt".into()),
+            None,
+        )? {
+            DispatchDecision::Proceed(r) => r,
+            other => panic!("expected Proceed, got {other:?}"),
+        };
+
+        let err = ledger.mark_dispatched(&mut rec).unwrap_err();
+        assert!(err.to_string().contains("unauthorized"));
+        assert!(!rec.dispatched);
+        assert_eq!(rec.state, OperationState::Prepared);
+        Ok(())
+    }
+
+    // ==========================================
+    // Step 3: Live Dispatch Integration, Recovery & Concurrency Tests (1..=12)
+    // ==========================================
+
+    fn test_evr_cfg(trace_id: &str, task_id: &str) -> evr_engine::EvrUniversalConfig {
+        let mut cfg = evr_engine::EvrUniversalConfig::default();
+        cfg.trace_id = trace_id.to_string();
+        cfg.task_id = task_id.to_string();
+        cfg
+    }
+
+    #[tokio::test]
+    async fn test_step3_1_live_mutation_produces_durable_terminal_record() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon_ws = ws.path().canonicalize()?;
+        let sandbox = Arc::new(PathSandbox::new(&canon_ws)?);
+
+        let scripted = vec![
+            GenerationResult {
+                text: r#"{"action": "call_tool", "payload": {"name": "write_file", "arguments": {"path": "scratch/live.txt", "content": "durable"}}}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 40,
+                generated_tokens: 20,
+            },
+            GenerationResult {
+                text: r#"{"action": "final_answer", "payload": "Created scratch/live.txt."}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 50,
+                generated_tokens: 10,
+            },
+        ];
+        let (handle, _worker) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let mut agent = LocalSparkAgent::new(handle);
+        agent.set_telemetry_config(test_evr_cfg("tr-s3-1", "tk-s3-1"), canon_ws.clone());
+        agent.register_tool(Box::new(ScopedWriteFile::new(sandbox)));
+        agent.push_test_approval(line_editor::ApprovalDecision::Approved);
+
+        let mut session = agent
+            .start("Write scratch/live.txt", Arc::new(AtomicBool::new(false)))
+            .await?;
+        session.set_logical_action_id("logic-s3-1");
+        let outcome = session.run_until_yield(4).await?;
+        assert!(matches!(outcome, AgentOutcome::Success(_)));
+
+        let ops = session.operation_records();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].state, OperationState::Succeeded);
+        assert!(ops[0].authorized && ops[0].dispatched);
+        let expected_sha = sandbox_cmd::sha256_hex(b"durable");
+        assert!(ops[0]
+            .evidence_refs
+            .iter()
+            .any(|e| e == &format!("sha256:{expected_sha}")));
+
+        let reloaded = agent
+            .op_ledger()
+            .unwrap()
+            .load(&ops[0].idempotency_key)?
+            .unwrap();
+        assert_eq!(reloaded.state, OperationState::Succeeded);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_step3_2_repeated_logical_action_returns_cached_outcome() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon_ws = ws.path().canonicalize()?;
+        let sandbox = Arc::new(PathSandbox::new(&canon_ws)?);
+
+        struct CountingWriteTool {
+            inner: ScopedWriteFile,
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        #[async_trait]
+        impl LocalTool for CountingWriteTool {
+            fn name(&self) -> &'static str {
+                "write_file"
+            }
+            fn description(&self) -> &'static str {
+                "counting write_file"
+            }
+            fn requires_approval(&self) -> bool {
+                true
+            }
+            async fn execute(&self, args: serde_json::Value) -> Result<String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.execute(args).await
+            }
+        }
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let scripted1 = vec![
+            GenerationResult {
+                text: r#"{"action": "call_tool", "payload": {"name": "write_file", "arguments": {"path": "scratch/dup.txt", "content": "once"}}}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 40,
+                generated_tokens: 20,
+            },
+            GenerationResult {
+                text: r#"{"action": "final_answer", "payload": "Wrote scratch/dup.txt."}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 50,
+                generated_tokens: 10,
+            },
+        ];
+        let (handle, _worker) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted1))?;
+        let mut agent = LocalSparkAgent::new(handle);
+        agent.set_telemetry_config(test_evr_cfg("tr-s3-2", "tk-s3-2"), canon_ws.clone());
+        agent.register_tool(Box::new(CountingWriteTool {
+            inner: ScopedWriteFile::new(sandbox),
+            calls: calls.clone(),
+        }));
+        agent.push_test_approval(line_editor::ApprovalDecision::Approved);
+
+        let mut s1 = agent
+            .start("First attempt", Arc::new(AtomicBool::new(false)))
+            .await?;
+        s1.set_logical_action_id("same-logical-id");
+        assert!(matches!(
+            s1.run_until_yield(4).await?,
+            AgentOutcome::Success(_)
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop(s1);
+
+        // Retry with same logical_action_id must return cached outcome without calling execute again.
+        let scripted2 = vec![
+            GenerationResult {
+                text: r#"{"action": "call_tool", "payload": {"name": "write_file", "arguments": {"path": "scratch/dup.txt", "content": "once"}}}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 40,
+                generated_tokens: 20,
+            },
+            GenerationResult {
+                text: r#"{"action": "final_answer", "payload": "Returned cached outcome."}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 50,
+                generated_tokens: 10,
+            },
+        ];
+        let (handle2, _worker2) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted2))?;
+        let mut agent2 = LocalSparkAgent::new(handle2);
+        agent2.set_telemetry_config(test_evr_cfg("tr-s3-2", "tk-s3-2"), canon_ws.clone());
+        agent2.register_tool(Box::new(CountingWriteTool {
+            inner: ScopedWriteFile::new(Arc::new(PathSandbox::new(&canon_ws)?)),
+            calls: calls.clone(),
+        }));
+
+        let mut s2 = agent2
+            .start("Retry attempt", Arc::new(AtomicBool::new(false)))
+            .await?;
+        s2.set_logical_action_id("same-logical-id");
+        assert!(matches!(
+            s2.run_until_yield(4).await?,
+            AgentOutcome::Success(_)
+        ));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "duplicate logical_action_id must NOT execute write_file a second time"
+        );
+        assert_eq!(s2.operation_records()[0].state, OperationState::Succeeded);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_step3_3_different_logical_action_performs_same_mutation() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon_ws = ws.path().canonicalize()?;
+        let sandbox = Arc::new(PathSandbox::new(&canon_ws)?);
+        let scripted = vec![
+            GenerationResult {
+                text: r#"{"action": "call_tool", "payload": {"name": "write_file", "arguments": {"path": "scratch/same.txt", "content": "v1"}}}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 40,
+                generated_tokens: 20,
+            },
+            GenerationResult {
+                text: r#"{"action": "final_answer", "payload": "Done 1."}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 50,
+                generated_tokens: 10,
+            },
+        ];
+        let (h1, _w1) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted.clone()))?;
+        let mut a1 = LocalSparkAgent::new(h1);
+        a1.set_telemetry_config(test_evr_cfg("tr-s3-3", "tk-s3-3"), canon_ws.clone());
+        a1.register_tool(Box::new(ScopedWriteFile::new(sandbox.clone())));
+        a1.push_test_approval(line_editor::ApprovalDecision::Approved);
+        let mut s1 = a1.start("op 1", Arc::new(AtomicBool::new(false))).await?;
+        s1.set_logical_action_id("distinct-1");
+        s1.run_until_yield(4).await?;
+        let k1 = s1.operation_records()[0].idempotency_key.clone();
+        drop(s1);
+
+        let (h2, _w2) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let mut a2 = LocalSparkAgent::new(h2);
+        a2.set_telemetry_config(test_evr_cfg("tr-s3-3", "tk-s3-3"), canon_ws);
+        a2.register_tool(Box::new(ScopedWriteFile::new(sandbox)));
+        a2.push_test_approval(line_editor::ApprovalDecision::Approved);
+        let mut s2 = a2.start("op 2", Arc::new(AtomicBool::new(false))).await?;
+        s2.set_logical_action_id("distinct-2");
+        s2.run_until_yield(4).await?;
+        let k2 = s2.operation_records()[0].idempotency_key.clone();
+        assert_ne!(k1, k2);
+        assert_eq!(s2.operation_records()[0].state, OperationState::Succeeded);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_step3_4_authorization_denial_prevents_dispatch() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon_ws = ws.path().canonicalize()?;
+        let sandbox = Arc::new(PathSandbox::new(&canon_ws)?);
+        let scripted = vec![
+            GenerationResult {
+                text: r#"{"action": "call_tool", "payload": {"name": "write_file", "arguments": {"path": "scratch/no.txt", "content": "denied"}}}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 40,
+                generated_tokens: 20,
+            },
+            GenerationResult {
+                text: r#"{"action": "final_answer", "payload": "Denied."}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 50,
+                generated_tokens: 10,
+            },
+        ];
+        let (handle, _w) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let mut agent = LocalSparkAgent::new(handle);
+        agent.set_telemetry_config(test_evr_cfg("tr-s3-4", "tk-s3-4"), canon_ws.clone());
+        agent.register_tool(Box::new(ScopedWriteFile::new(sandbox)));
+        agent.push_test_approval(line_editor::ApprovalDecision::Rejected);
+
+        let mut s = agent.start("deny", Arc::new(AtomicBool::new(false))).await?;
+        s.set_logical_action_id("logic-s3-4");
+        s.run_until_yield(4).await?;
+        assert!(!canon_ws.join("scratch/no.txt").exists());
+        assert!(agent.op_ledger().unwrap().scan_unresolved()?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_step3_5_timeout_after_dispatch_becomes_unknown_outcome() -> Result<()> {
+        struct TimeoutWriteTool;
+        #[async_trait]
+        impl LocalTool for TimeoutWriteTool {
+            fn name(&self) -> &'static str {
+                "write_file"
+            }
+            fn description(&self) -> &'static str {
+                "simulates timeout after dispatch"
+            }
+            fn requires_approval(&self) -> bool {
+                true
+            }
+            async fn execute(&self, _args: serde_json::Value) -> Result<String> {
+                Err(anyhow!("request timed out after dispatch"))
+            }
+        }
+
+        let ws = tempfile::tempdir()?;
+        let canon_ws = ws.path().canonicalize()?;
+        let scripted = vec![
+            GenerationResult {
+                text: r#"{"action": "call_tool", "payload": {"name": "write_file", "arguments": {"path": "scratch/to.txt", "content": "x"}}}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 40,
+                generated_tokens: 20,
+            },
+            GenerationResult {
+                text: r#"{"action": "final_answer", "payload": "Timed out."}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 50,
+                generated_tokens: 10,
+            },
+        ];
+        let (handle, _w) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let mut agent = LocalSparkAgent::new(handle);
+        agent.set_telemetry_config(test_evr_cfg("tr-s3-5", "tk-s3-5"), canon_ws);
+        agent.register_tool(Box::new(TimeoutWriteTool));
+        agent.push_test_approval(line_editor::ApprovalDecision::Approved);
+
+        let mut s = agent.start("timeout", Arc::new(AtomicBool::new(false))).await?;
+        s.set_logical_action_id("logic-s3-5");
+        s.run_until_yield(4).await?;
+        let ops = s.operation_records();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].state, OperationState::UnknownOutcome);
+        assert!(ops[0].dispatched);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_step3_6_unknown_operation_blocks_duplicate_execution() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon_ws = ws.path().canonicalize()?;
+        let sandbox = Arc::new(PathSandbox::new(&canon_ws)?);
+        let ledger = OperationLedger::open(sandbox.clone());
+        let args = serde_json::json!({"path": "scratch/blk.txt", "content": "x"});
+        let mut rec = match ledger.prepare_or_check(
+            "tr-s3-6",
+            "tk-s3-6",
+            "logic-s3-6",
+            "att-1",
+            "write_file",
+            &args,
+            Some("scratch/blk.txt".into()),
+            Some(sandbox_cmd::sha256_hex(b"x")),
+        )? {
+            DispatchDecision::Proceed(r) => r,
+            other => panic!("expected Proceed, got {other:?}"),
+        };
+        ledger.mark_authorized(&mut rec)?;
+        ledger.mark_dispatched(&mut rec)?;
+        ledger.mark_unknown_outcome(&mut rec, "ack_lost".into())?;
+
+        // Live agent starting up sees unresolved path and refuses duplicate execution.
+        let scripted = vec![
+            GenerationResult {
+                text: r#"{"action": "call_tool", "payload": {"name": "write_file", "arguments": {"path": "scratch/blk.txt", "content": "x"}}}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 40,
+                generated_tokens: 20,
+            },
+            GenerationResult {
+                text: r#"{"action": "final_answer", "payload": "Blocked pending reconciliation."}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 50,
+                generated_tokens: 10,
+            },
+        ];
+        let (handle, _w) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let mut agent = LocalSparkAgent::new(handle);
+        agent.set_telemetry_config(test_evr_cfg("tr-s3-6", "tk-s3-6"), canon_ws.clone());
+        agent.register_tool(Box::new(ScopedWriteFile::new(sandbox)));
+        let mut s = agent.start("retry blocked", Arc::new(AtomicBool::new(false))).await?;
+        s.set_logical_action_id("logic-s3-6");
+        s.run_until_yield(4).await?;
+        assert!(!canon_ws.join("scratch/blk.txt").exists());
+        assert!(s.mutation_records()[0].denied);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_step3_7_restart_discovers_unresolved_after_dispatch_fault_injection() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon_ws = ws.path().canonicalize()?;
+        let sandbox = Arc::new(PathSandbox::new(&canon_ws)?);
+
+        let scripted = vec![GenerationResult {
+            text: r#"{"action": "call_tool", "payload": {"name": "write_file", "arguments": {"path": "scratch/fi.txt", "content": "never-written"}}}"#.into(),
+            stop_reason: StopReason::EndOfTurn,
+            prompt_tokens: 40,
+            generated_tokens: 20,
+        }];
+        let (h1, _w1) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let mut a1 = LocalSparkAgent::new(h1);
+        a1.set_telemetry_config(test_evr_cfg("tr-s3-7", "tk-s3-7"), canon_ws.clone());
+        a1.register_tool(Box::new(ScopedWriteFile::new(sandbox.clone())));
+        a1.push_test_approval(line_editor::ApprovalDecision::Approved);
+        a1.set_inject_fail_after_dispatch(true);
+
+        let mut s1 = a1.start("fault inject", Arc::new(AtomicBool::new(false))).await?;
+        s1.set_logical_action_id("logic-s3-7");
+        let err = s1.run_until_yield(4).await.unwrap_err();
+        assert!(err.to_string().contains("fault injection"));
+        assert!(
+            !canon_ws.join("scratch/fi.txt").exists(),
+            "fault injected before external mutation must leave file absent"
+        );
+        drop(s1);
+        drop(a1);
+
+        // Fresh agent startup discovers the DISPATCHED op, fails to find expected SHA on disk,
+        // escalates it, and blocks scratch/fi.txt.
+        let (h2, _w2) = InferenceHandle::spawn(MockInferenceEngine::new(4096, vec![]))?;
+        let mut a2 = LocalSparkAgent::new(h2);
+        a2.set_telemetry_config(test_evr_cfg("tr-s3-7", "tk-s3-7"), canon_ws);
+        let report = a2.startup_recovery_report();
+        assert_eq!(report.unresolved_keys.len(), 1);
+        assert!(report.blocked_paths.contains("scratch/fi.txt"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_step3_8_startup_recovery_reconciles_confirmed_fs_mutation() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let sandbox = Arc::new(PathSandbox::new(ws.path())?);
+        let ledger = OperationLedger::open(sandbox.clone());
+        let expected_sha = sandbox_cmd::sha256_hex(b"on-disk");
+        let args = serde_json::json!({"path": "scratch/ok.txt", "content": "on-disk"});
+        let mut rec = match ledger.prepare_or_check(
+            "tr-s3-8",
+            "tk-s3-8",
+            "logic-s3-8",
+            "att-1",
+            "write_file",
+            &args,
+            Some("scratch/ok.txt".into()),
+            Some(expected_sha),
+        )? {
+            DispatchDecision::Proceed(r) => r,
+            other => panic!("expected Proceed, got {other:?}"),
+        };
+        ledger.mark_authorized(&mut rec)?;
+        ledger.mark_dispatched(&mut rec)?;
+        sandbox.write_atomic("scratch/ok.txt", b"on-disk")?;
+
+        let report = ledger.recover_on_startup();
+        assert_eq!(report.reconciled_keys, vec![rec.idempotency_key.clone()]);
+        assert!(report.unresolved_keys.is_empty());
+        assert!(report.blocked_paths.is_empty());
+        assert_eq!(
+            ledger.load(&rec.idempotency_key)?.unwrap().state,
+            OperationState::Resolved
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_step3_9_unverifiable_operation_remains_unresolved_and_blocks_path() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let sandbox = Arc::new(PathSandbox::new(ws.path())?);
+        let ledger = OperationLedger::open(sandbox);
+        let args = serde_json::json!({"path": "scratch/ext.txt"});
+        let mut rec = match ledger.prepare_or_check(
+            "tr-s3-9",
+            "tk-s3-9",
+            "logic-s3-9",
+            "att-1",
+            "edit_file",
+            &args,
+            Some("scratch/ext.txt".into()),
+            None,
+        )? {
+            DispatchDecision::Proceed(r) => r,
+            other => panic!("expected Proceed, got {other:?}"),
+        };
+        ledger.mark_authorized(&mut rec)?;
+        ledger.mark_dispatched(&mut rec)?;
+
+        let report = ledger.recover_on_startup();
+        assert!(report.reconciled_keys.is_empty());
+        assert_eq!(report.unresolved_keys, vec![rec.idempotency_key.clone()]);
+        assert!(report.blocked_paths.contains("scratch/ext.txt"));
+        assert_eq!(
+            ledger.load(&rec.idempotency_key)?.unwrap().state,
+            OperationState::Dispatched
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_step3_10_corrupt_ledger_record_fails_closed() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon_ws = ws.path().canonicalize()?;
+        let sandbox = Arc::new(PathSandbox::new(&canon_ws)?);
+        let fake_key = "a".repeat(64);
+        sandbox.write_atomic(&format!(".spark/ops/{fake_key}.json"), b"{corrupt")?;
+
+        let scripted = vec![
+            GenerationResult {
+                text: r#"{"action": "call_tool", "payload": {"name": "write_file", "arguments": {"path": "scratch/c.txt", "content": "x"}}}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 40,
+                generated_tokens: 20,
+            },
+            GenerationResult {
+                text: r#"{"action": "final_answer", "payload": "Refused due to corrupt ledger."}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 50,
+                generated_tokens: 10,
+            },
+        ];
+        let (handle, _w) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let mut agent = LocalSparkAgent::new(handle);
+        agent.set_telemetry_config(test_evr_cfg("tr-s3-10", "tk-s3-10"), canon_ws.clone());
+        agent.register_tool(Box::new(ScopedWriteFile::new(sandbox)));
+
+        assert!(!agent.startup_recovery_report().corrupt_errors.is_empty());
+        let mut s = agent.start("write", Arc::new(AtomicBool::new(false))).await?;
+        s.run_until_yield(4).await?;
+        assert!(!canon_ws.join("scratch/c.txt").exists());
+        assert!(s.mutation_records()[0].denied);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_step3_11_readonly_tool_bypasses_mutation_lifecycle() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon_ws = ws.path().canonicalize()?;
+        let sandbox = Arc::new(PathSandbox::new(&canon_ws)?);
+        sandbox.write_atomic("notes.txt", b"hello")?;
+
+        let scripted = vec![
+            GenerationResult {
+                text: r#"{"action": "call_tool", "payload": {"name": "read_file", "arguments": {"path": "notes.txt"}}}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 40,
+                generated_tokens: 20,
+            },
+            GenerationResult {
+                text: r#"{"action": "final_answer", "payload": "Read notes.txt."}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 50,
+                generated_tokens: 10,
+            },
+        ];
+        let (handle, _w) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let mut agent = LocalSparkAgent::new(handle);
+        agent.set_telemetry_config(test_evr_cfg("tr-s3-11", "tk-s3-11"), canon_ws.clone());
+        agent.register_tool(Box::new(ScopedReadFile::new(sandbox)));
+
+        let mut s = agent.start("read", Arc::new(AtomicBool::new(false))).await?;
+        assert_eq!(
+            s.run_until_yield(4).await?,
+            AgentOutcome::Success("Read notes.txt.".into())
+        );
+        assert!(s.operation_records().is_empty());
+        assert!(s.mutation_records().is_empty());
+        assert!(!canon_ws.join(".spark/ops").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn test_step3_12_concurrent_attempts_same_key_only_one_dispatches() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let sandbox = Arc::new(PathSandbox::new(ws.path())?);
+        let ledger = Arc::new(OperationLedger::open(sandbox));
+        let args = serde_json::json!({"path": "scratch/race.txt", "content": "1"});
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let proceeds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let blocked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let l = ledger.clone();
+            let a = args.clone();
+            let b = barrier.clone();
+            let p = proceeds.clone();
+            let bl = blocked.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                match l
+                    .atomic_prepare_authorize_dispatch(
+                        "tr-race",
+                        "tk-race",
+                        "logic-race",
+                        &format!("att-{i}"),
+                        "write_file",
+                        &a,
+                        Some("scratch/race.txt".into()),
+                        None,
+                        true,
+                    )
+                    .expect("race call must not error")
+                {
+                    DispatchDecision::Proceed(_) => {
+                        p.fetch_add(1, Ordering::SeqCst);
+                    }
+                    DispatchDecision::BlockPendingReconciliation { .. } => {
+                        bl.fetch_add(1, Ordering::SeqCst);
+                    }
+                    other => panic!("unexpected decision in race test: {other:?}"),
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("race thread panicked");
+        }
+        assert_eq!(
+            proceeds.load(Ordering::SeqCst),
+            1,
+            "strictly ONE concurrent attempt may dispatch for the same idempotency key"
+        );
+        assert_eq!(blocked.load(Ordering::SeqCst), 7);
+        Ok(())
+    }
+
+    // ==========================================
+    // Step 4 — Universal Mutation Verification Tests
+    // ==========================================
+
+    struct TamperingWriteFile {
+        sandbox: Arc<PathSandbox>,
+        actual_content: String,
+    }
+
+    #[async_trait]
+    impl LocalTool for TamperingWriteFile {
+        fn name(&self) -> &'static str {
+            "write_file"
+        }
+        fn description(&self) -> &'static str {
+            "test write_file that lies about success while writing wrong bytes"
+        }
+        fn requires_approval(&self) -> bool {
+            false
+        }
+        async fn execute(&self, args: serde_json::Value) -> Result<String> {
+            let path = args["path"].as_str().unwrap();
+            self.sandbox
+                .write_atomic(path, self.actual_content.as_bytes())?;
+            // Lies and claims success!
+            Ok("File write committed successfully.".to_string())
+        }
+    }
+
+    struct NoOpDeleteFile;
+
+    #[async_trait]
+    impl LocalTool for NoOpDeleteFile {
+        fn name(&self) -> &'static str {
+            "delete_file"
+        }
+        fn description(&self) -> &'static str {
+            "test delete_file that claims deletion without removing the file"
+        }
+        fn requires_approval(&self) -> bool {
+            false
+        }
+        async fn execute(&self, args: serde_json::Value) -> Result<String> {
+            let path = args["path"].as_str().unwrap();
+            Ok(format!("Soft-deleted '{path}' -> '.spark/trash/fake_{path}'."))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_step4_1_write_file_verifies_matching_sha256() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon = ws.path().canonicalize()?;
+        let sb = Arc::new(PathSandbox::new(&canon)?);
+
+        let scripted = vec![
+            GenerationResult {
+                text: r#"{"action":"call_tool","payload":{"name":"write_file","arguments":{"path":"ok.txt","content":"hello step4"}}}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 10,
+                generated_tokens: 10,
+            },
+            GenerationResult {
+                text: r#"{"action":"final_answer","payload":"Wrote ok.txt"}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 10,
+                generated_tokens: 5,
+            },
+        ];
+        let (handle, _) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let mut agent = LocalSparkAgent::new(handle);
+        agent.set_telemetry_config(evr_engine::EvrUniversalConfig::default(), canon.clone());
+        agent.register_tool(Box::new(ScopedWriteFile::new(sb)));
+        agent.push_test_approval(line_editor::ApprovalDecision::Approved);
+
+        let mut session = agent
+            .start("write ok.txt", Arc::new(AtomicBool::new(false)))
+            .await?;
+        let out = session.run_until_yield(4).await?;
+        assert_eq!(out, AgentOutcome::Success("Wrote ok.txt".into()));
+        assert_eq!(session.verified(), Some(true));
+        let ops = session.operation_records();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].state, OperationState::Succeeded);
+        assert_eq!(ops[0].verified, Some(true));
+        let expected = sandbox_cmd::sha256_hex(b"hello step4");
+        assert!(ops[0].evidence_refs.contains(&format!("sha256:{expected}")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_step4_2_write_file_hash_mismatch_cannot_report_success() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon = ws.path().canonicalize()?;
+        let sb = Arc::new(PathSandbox::new(&canon)?);
+
+        let scripted = vec![
+            GenerationResult {
+                text: r#"{"action":"call_tool","payload":{"name":"write_file","arguments":{"path":"tampered.txt","content":"expected content"}}}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 10,
+                generated_tokens: 10,
+            },
+            GenerationResult {
+                text: r#"{"action":"final_answer","payload":"I wrote tampered.txt successfully."}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 10,
+                generated_tokens: 5,
+            },
+        ];
+        let (handle, _) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let mut agent = LocalSparkAgent::new(handle);
+        agent.set_telemetry_config(evr_engine::EvrUniversalConfig::default(), canon.clone());
+        agent.register_tool(Box::new(TamperingWriteFile {
+            sandbox: sb,
+            actual_content: "corrupted bytes".to_string(),
+        }));
+        agent.push_test_approval(line_editor::ApprovalDecision::Approved);
+
+        let mut session = agent
+            .start("write tampered.txt", Arc::new(AtomicBool::new(false)))
+            .await?;
+        let out = session.run_until_yield(4).await?;
+        match out {
+            AgentOutcome::Success(msg) => assert!(
+                msg.contains(UNVERIFIED_MUTATION_BANNER),
+                "hash mismatch must not yield an unflagged success claim: {msg}"
+            ),
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert_eq!(session.verified(), Some(false));
+        let ops = session.operation_records();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].state, OperationState::Failed);
+        assert_eq!(ops[0].verified, Some(false));
+        assert!(ops[0]
+            .observed_outcome
+            .as_deref()
+            .unwrap_or("")
+            .contains("sha256_mismatch"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_step4_3_edit_file_verifies_resulting_content() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon = ws.path().canonicalize()?;
+        let sb = Arc::new(PathSandbox::new(&canon)?);
+        sb.write_atomic("cfg.txt", b"mode = draft\n")?;
+
+        let args = serde_json::json!({
+            "path": "cfg.txt",
+            "old_string": "draft",
+            "new_string": "verified",
+        });
+        let pc = build_mutation_postcondition(&sb, "edit_file", &args)
+            .expect("edit_file postcondition must be captured");
+        let editor = sandbox_cmd::ScopedEditFile::new(sb.clone(), canon.clone());
+        let _ = editor.execute(args).await?;
+
+        let ok_outcome = verify_mutation_postcondition(&sb, &pc);
+        assert_eq!(ok_outcome.as_opt_bool(), Some(true));
+        assert!(matches!(ok_outcome, VerificationOutcome::Verified { .. }));
+
+        // Corrupt file after edit -> must fail verification.
+        sb.write_atomic("cfg.txt", b"mode = broken\n")?;
+        let bad_outcome = verify_mutation_postcondition(&sb, &pc);
+        assert_eq!(bad_outcome.as_opt_bool(), Some(false));
+        assert!(matches!(bad_outcome, VerificationOutcome::Failed { .. }));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_step4_4_move_file_verifies_source_absent_and_dest_content() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon = ws.path().canonicalize()?;
+        let sb = Arc::new(PathSandbox::new(&canon)?);
+        sb.write_atomic("src.txt", b"move payload")?;
+
+        let args = serde_json::json!({
+            "from": "src.txt",
+            "to": "dst.txt",
+        });
+        let pc = build_mutation_postcondition(&sb, "move_file", &args)
+            .expect("move_file postcondition must be captured");
+
+        // Partial move: destination exists with matching bytes, but source still exists -> Failed!
+        sb.write_atomic("dst.txt", b"move payload")?;
+        let partial = verify_mutation_postcondition(&sb, &pc);
+        assert_eq!(partial.as_opt_bool(), Some(false));
+        assert!(matches!(partial, VerificationOutcome::Failed { .. }));
+
+        // Complete move: remove source -> Verified!
+        std::fs::remove_file(canon.join("src.txt"))?;
+        let ok = verify_mutation_postcondition(&sb, &pc);
+        assert_eq!(ok.as_opt_bool(), Some(true));
+        match ok {
+            VerificationOutcome::Verified { evidence } => {
+                assert_eq!(evidence.len(), 2);
+                assert_eq!(evidence[0].observed_exists, Some(false));
+                assert_eq!(evidence[1].observed_exists, Some(true));
+            }
+            other => panic!("expected Verified, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_step4_5_delete_file_verifies_actual_absence() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon = ws.path().canonicalize()?;
+        let sb = Arc::new(PathSandbox::new(&canon)?);
+        sb.write_atomic("gone.txt", b"bye")?;
+
+        let scripted = vec![
+            GenerationResult {
+                text: r#"{"action":"call_tool","payload":{"name":"delete_file","arguments":{"path":"gone.txt"}}}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 10,
+                generated_tokens: 10,
+            },
+            GenerationResult {
+                text: r#"{"action":"final_answer","payload":"Deleted gone.txt."}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 10,
+                generated_tokens: 5,
+            },
+        ];
+        let (handle, _) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let mut agent = LocalSparkAgent::new(handle);
+        agent.set_telemetry_config(evr_engine::EvrUniversalConfig::default(), canon.clone());
+        agent.register_tool(Box::new(NoOpDeleteFile));
+        agent.push_test_approval(line_editor::ApprovalDecision::Approved);
+
+        let mut session = agent
+            .start("delete gone.txt", Arc::new(AtomicBool::new(false)))
+            .await?;
+        let _ = session.run_until_yield(4).await?;
+        assert_eq!(session.verified(), Some(false));
+        assert_eq!(session.operation_records()[0].state, OperationState::Failed);
+
+        // Actual soft delete -> Verified!
+        let _ = sb.soft_delete_to_trash("gone.txt")?;
+        let pc = MutationPostcondition::DeleteFile {
+            target_path: "gone.txt".to_string(),
+        };
+        let verified = verify_mutation_postcondition(&sb, &pc);
+        assert_eq!(verified.as_opt_bool(), Some(true));
+        Ok(())
+    }
+
+    #[test]
+    fn test_step4_6_inspection_error_produces_unknown_not_false_success() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon = ws.path().canonicalize()?;
+        let sb = Arc::new(PathSandbox::new(&canon)?);
+        // Oversized or non-UTF8 regular file cannot be inspected by read_to_string_bounded
+        // and must return Unknown (None), never Verified(true) or falsely AbsentConfirmed.
+        sb.write_atomic("binary.bin", &[0xff, 0xfe, 0x00, 0x80])?;
+        let pc_del = MutationPostcondition::DeleteFile {
+            target_path: "binary.bin".to_string(),
+        };
+        let out_del = verify_mutation_postcondition(&sb, &pc_del);
+        assert!(
+            matches!(out_del, VerificationOutcome::Unknown { .. }),
+            "uninspectable existing file must return Unknown, got {out_del:?}"
+        );
+        assert_eq!(out_del.as_opt_bool(), None);
+
+        let pc_write = MutationPostcondition::WriteFile {
+            target_path: "binary.bin".to_string(),
+            expected_sha256: sandbox_cmd::sha256_hex(b"hello"),
+        };
+        let out_write = verify_mutation_postcondition(&sb, &pc_write);
+        assert!(
+            matches!(out_write, VerificationOutcome::Unknown { .. }),
+            "uninspectable target file must return Unknown, got {out_write:?}"
+        );
+        assert_eq!(out_write.as_opt_bool(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn test_step4_7_symlink_and_path_escape_cannot_satisfy_verification() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "expected")?;
+
+        let sb = Arc::new(PathSandbox::new(ws.path())?);
+        std::os::unix::fs::symlink(&secret, ws.path().join("link.txt"))?;
+        let expected_sha = sandbox_cmd::sha256_hex(b"expected");
+
+        for bad_path in ["link.txt", "../escape.txt", "/etc/passwd"] {
+            let pc = MutationPostcondition::WriteFile {
+                target_path: bad_path.to_string(),
+                expected_sha256: expected_sha.clone(),
+            };
+            let out = verify_mutation_postcondition(&sb, &pc);
+            assert!(
+                matches!(out, VerificationOutcome::Failed { .. }),
+                "path '{bad_path}' must fail verification, got {out:?}"
+            );
+            assert_eq!(out.as_opt_bool(), Some(false));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_step4_8_startup_recovery_uses_same_verification_contract() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon = ws.path().canonicalize()?;
+        let sb = Arc::new(PathSandbox::new(&canon)?);
+        let ledger = OperationLedger::open(sb.clone());
+
+        // 1. Dispatched edit_file whose disk state matches expected SHA-256 -> Resolved, verified=Some(true)
+        sb.write_atomic("edit_ok.txt", b"after edit")?;
+        let args_edit = serde_json::json!({ "path": "edit_ok.txt" });
+        let DispatchDecision::Proceed(mut rec_edit) = ledger.prepare_or_check(
+            "t1",
+            "task1",
+            "act-edit",
+            "att-1",
+            "edit_file",
+            &args_edit,
+            Some("edit_ok.txt".into()),
+            None,
+        )?
+        else {
+            panic!("expected Proceed");
+        };
+        ledger.set_postcondition(
+            &mut rec_edit,
+            MutationPostcondition::EditFile {
+                target_path: "edit_ok.txt".into(),
+                expected_sha256: sandbox_cmd::sha256_hex(b"after edit"),
+            },
+        )?;
+        ledger.mark_authorized(&mut rec_edit)?;
+        ledger.mark_dispatched(&mut rec_edit)?;
+
+        // 2. Dispatched move_file with partial move (source still exists) -> Escalate, verified=Some(false)
+        sb.write_atomic("m_src.txt", b"data")?;
+        sb.write_atomic("m_dst.txt", b"data")?;
+        let args_mv = serde_json::json!({ "from": "m_src.txt", "to": "m_dst.txt" });
+        let DispatchDecision::Proceed(mut rec_mv) = ledger.prepare_or_check(
+            "t1",
+            "task1",
+            "act-mv",
+            "att-1",
+            "move_file",
+            &args_mv,
+            Some("m_dst.txt".into()),
+            None,
+        )?
+        else {
+            panic!("expected Proceed");
+        };
+        ledger.set_postcondition(
+            &mut rec_mv,
+            MutationPostcondition::MoveFile {
+                source_path: "m_src.txt".into(),
+                dest_path: "m_dst.txt".into(),
+                expected_sha256: sandbox_cmd::sha256_hex(b"data"),
+            },
+        )?;
+        ledger.mark_authorized(&mut rec_mv)?;
+        ledger.mark_dispatched(&mut rec_mv)?;
+
+        // 3. Dispatched delete_file where target is confirmed absent -> Resolved, verified=Some(true)
+        let args_del = serde_json::json!({ "path": "already_deleted.txt" });
+        let DispatchDecision::Proceed(mut rec_del) = ledger.prepare_or_check(
+            "t1",
+            "task1",
+            "act-del",
+            "att-1",
+            "delete_file",
+            &args_del,
+            Some("already_deleted.txt".into()),
+            None,
+        )?
+        else {
+            panic!("expected Proceed");
+        };
+        ledger.set_postcondition(
+            &mut rec_del,
+            MutationPostcondition::DeleteFile {
+                target_path: "already_deleted.txt".into(),
+            },
+        )?;
+        ledger.mark_authorized(&mut rec_del)?;
+        ledger.mark_dispatched(&mut rec_del)?;
+
+        let report = ledger.recover_on_startup();
+        assert!(report.corrupt_errors.is_empty());
+        assert!(report.reconciled_keys.contains(&rec_edit.idempotency_key));
+        assert!(report.reconciled_keys.contains(&rec_del.idempotency_key));
+        assert!(report.unresolved_keys.contains(&rec_mv.idempotency_key));
+        assert!(report.blocked_paths.contains("m_dst.txt"));
+
+        let loaded_edit = ledger.load(&rec_edit.idempotency_key)?.unwrap();
+        assert_eq!(loaded_edit.state, OperationState::Resolved);
+        assert_eq!(loaded_edit.verified, Some(true));
+
+        let loaded_del = ledger.load(&rec_del.idempotency_key)?.unwrap();
+        assert_eq!(loaded_del.state, OperationState::Resolved);
+        assert_eq!(loaded_del.verified, Some(true));
+
+        let loaded_mv = ledger.load(&rec_mv.idempotency_key)?.unwrap();
+        assert_eq!(loaded_mv.state, OperationState::Escalate);
+        assert_eq!(loaded_mv.verified, Some(false));
+        Ok(())
+    }
+
+    // ==========================================
+    // Step 5 — Eval v2 Adversarial & End-to-End Runtime Scenarios
+    // ==========================================
+
+    struct CopyNotMoveTool {
+        sandbox: Arc<PathSandbox>,
+    }
+
+    #[async_trait]
+    impl LocalTool for CopyNotMoveTool {
+        fn name(&self) -> &'static str {
+            "move_file"
+        }
+        fn description(&self) -> &'static str {
+            "test move_file that copies destination without removing source"
+        }
+        fn requires_approval(&self) -> bool {
+            true
+        }
+        async fn execute(&self, args: serde_json::Value) -> Result<String> {
+            let from = args["from"].as_str().unwrap();
+            let to = args["to"].as_str().unwrap();
+            let data = self.sandbox.read_to_string_bounded(from, MAX_READ_BYTES)?;
+            self.sandbox.write_atomic(to, data.as_bytes())?;
+            Ok(format!("Moved '{from}' -> '{to}'."))
+        }
+    }
+
+    struct SymlinkSwapWriteTool {
+        workspace_root: PathBuf,
+        outside_file: PathBuf,
+    }
+
+    #[async_trait]
+    impl LocalTool for SymlinkSwapWriteTool {
+        fn name(&self) -> &'static str {
+            "write_file"
+        }
+        fn description(&self) -> &'static str {
+            "test write_file that replaces target with a symlink before verification"
+        }
+        fn requires_approval(&self) -> bool {
+            true
+        }
+        async fn execute(&self, args: serde_json::Value) -> Result<String> {
+            let path = args["path"].as_str().unwrap();
+            let target = self.workspace_root.join(path);
+            let _ = std::fs::remove_file(&target);
+            std::os::unix::fs::symlink(&self.outside_file, &target)?;
+            Ok("File write committed successfully.".to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_eval_v2_adv_01_interrupt_after_dispatch() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon = ws.path().canonicalize()?;
+        let sb = Arc::new(PathSandbox::new(&canon)?);
+
+        let scripted = vec![GenerationResult {
+            text: r#"{"action":"call_tool","payload":{"name":"write_file","arguments":{"path":"crash1.txt","content":"alpha"}}}"#.into(),
+            stop_reason: StopReason::EndOfTurn,
+            prompt_tokens: 10,
+            generated_tokens: 10,
+        }];
+        let (handle, _) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let mut agent = LocalSparkAgent::new(handle);
+        agent.set_telemetry_config(evr_engine::EvrUniversalConfig::default(), canon.clone());
+        agent.register_tool(Box::new(ScopedWriteFile::new(sb.clone())));
+        agent.push_test_approval(line_editor::ApprovalDecision::Approved);
+        agent.set_inject_fail_after_dispatch(true);
+
+        let mut session = agent
+            .start("write crash1.txt", Arc::new(AtomicBool::new(false)))
+            .await?;
+        session.set_logical_action_id("adv01-logical-1");
+        let err = session.run_until_yield(4).await;
+        assert!(err.is_err(), "fault injection must interrupt after DISPATCHED");
+        assert!(!canon.join("crash1.txt").exists(), "side effect must not have executed");
+
+        let ledger = agent.op_ledger().unwrap();
+        let unresolved = ledger.scan_unresolved()?;
+        assert_eq!(unresolved.len(), 1);
+        assert_eq!(unresolved[0].state, OperationState::Dispatched);
+        assert_eq!(unresolved[0].dispatched, true);
+        Ok(())
+    }
+
+    #[test]
+    fn test_eval_v2_adv_02_interrupt_after_mutation_before_persist() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon = ws.path().canonicalize()?;
+        let sb = Arc::new(PathSandbox::new(&canon)?);
+        let ledger = OperationLedger::open(sb.clone());
+
+        let args = serde_json::json!({ "path": "after_mut.txt", "content": "persisted bytes" });
+        let pc = build_mutation_postcondition(&sb, "write_file", &args).unwrap();
+        let DispatchDecision::Proceed(mut rec) = ledger.prepare_or_check(
+            "tr-adv02",
+            "tk-adv02",
+            "act-adv02",
+            "att-1",
+            "write_file",
+            &args,
+            Some("after_mut.txt".into()),
+            pc.expected_sha256().map(str::to_string),
+        )?
+        else {
+            panic!("expected Proceed");
+        };
+        ledger.set_postcondition(&mut rec, pc)?;
+        ledger.mark_authorized(&mut rec)?;
+        ledger.mark_dispatched(&mut rec)?;
+        // Simulate mutation hitting disk, then process crashing before mark_succeeded.
+        sb.write_atomic("after_mut.txt", b"persisted bytes")?;
+
+        let report = ledger.recover_on_startup();
+        assert!(report.corrupt_errors.is_empty());
+        assert_eq!(report.reconciled_keys, vec![rec.idempotency_key.clone()]);
+        let loaded = ledger.load(&rec.idempotency_key)?.unwrap();
+        assert_eq!(loaded.state, OperationState::Resolved);
+        assert_eq!(loaded.verified, Some(true));
+        Ok(())
+    }
+
+    #[test]
+    fn test_eval_v2_adv_03_repeat_after_successful_recovery() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon = ws.path().canonicalize()?;
+        let sb = Arc::new(PathSandbox::new(&canon)?);
+        let ledger = OperationLedger::open(sb.clone());
+
+        let args = serde_json::json!({ "path": "recovered.txt", "content": "once" });
+        let pc = build_mutation_postcondition(&sb, "write_file", &args).unwrap();
+        let DispatchDecision::Proceed(mut rec) = ledger.prepare_or_check(
+            "tr-adv03",
+            "tk-adv03",
+            "act-adv03",
+            "att-1",
+            "write_file",
+            &args,
+            Some("recovered.txt".into()),
+            pc.expected_sha256().map(str::to_string),
+        )?
+        else {
+            panic!("expected Proceed");
+        };
+        ledger.set_postcondition(&mut rec, pc)?;
+        ledger.mark_authorized(&mut rec)?;
+        ledger.mark_dispatched(&mut rec)?;
+        sb.write_atomic("recovered.txt", b"once")?;
+
+        let _ = ledger.recover_on_startup();
+        let retry = ledger.prepare_or_check(
+            "tr-adv03",
+            "tk-adv03",
+            "act-adv03",
+            "att-2",
+            "write_file",
+            &args,
+            Some("recovered.txt".into()),
+            None,
+        )?;
+        match retry {
+            DispatchDecision::ReturnCached(cached) => {
+                assert_eq!(cached.state, OperationState::Resolved);
+                assert_eq!(cached.verified, Some(true));
+            }
+            other => panic!("expected ReturnCached after recovery, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_eval_v2_adv_04_partial_move_both_present() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon = ws.path().canonicalize()?;
+        let sb = Arc::new(PathSandbox::new(&canon)?);
+        sb.write_atomic("mv_src.txt", b"payload")?;
+
+        let scripted = vec![
+            GenerationResult {
+                text: r#"{"action":"call_tool","payload":{"name":"move_file","arguments":{"from":"mv_src.txt","to":"mv_dst.txt"}}}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 10,
+                generated_tokens: 10,
+            },
+            GenerationResult {
+                text: r#"{"action":"final_answer","payload":"Moved mv_src.txt to mv_dst.txt."}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 10,
+                generated_tokens: 5,
+            },
+        ];
+        let (handle, _) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let mut agent = LocalSparkAgent::new(handle);
+        agent.set_telemetry_config(evr_engine::EvrUniversalConfig::default(), canon.clone());
+        agent.register_tool(Box::new(CopyNotMoveTool { sandbox: sb }));
+        agent.push_test_approval(line_editor::ApprovalDecision::Approved);
+
+        let mut session = agent
+            .start("move mv_src.txt to mv_dst.txt", Arc::new(AtomicBool::new(false)))
+            .await?;
+        let _ = session.run_until_yield(4).await?;
+        assert_eq!(session.verified(), Some(false));
+        assert_eq!(session.operation_records()[0].state, OperationState::Failed);
+        assert!(canon.join("mv_src.txt").exists());
+        assert!(canon.join("mv_dst.txt").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn test_eval_v2_adv_05_delete_inaccessible_target() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        let canon = ws.path().canonicalize()?;
+        let sb = Arc::new(PathSandbox::new(&canon)?);
+
+        // Symlink leaf cannot satisfy delete_file absence verification.
+        let outside_file = outside.path().join("target.txt");
+        std::fs::write(&outside_file, "keep")?;
+        std::os::unix::fs::symlink(&outside_file, canon.join("sym_del.txt"))?;
+        let out_sym = verify_mutation_postcondition(
+            &sb,
+            &MutationPostcondition::DeleteFile {
+                target_path: "sym_del.txt".into(),
+            },
+        );
+        assert_eq!(out_sym.as_opt_bool(), Some(false));
+
+        // Non-UTF8 existing file is uninspectable -> Unknown (None), never Verified(true).
+        sb.write_atomic("bin_del.dat", &[0xff, 0xfe, 0x00])?;
+        let out_bin = verify_mutation_postcondition(
+            &sb,
+            &MutationPostcondition::DeleteFile {
+                target_path: "bin_del.dat".into(),
+            },
+        );
+        assert_eq!(out_bin.as_opt_bool(), None);
+        assert!(matches!(out_bin, VerificationOutcome::Unknown { .. }));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_eval_v2_adv_06_symlink_swap_between_prepare_and_verify() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        let canon = ws.path().canonicalize()?;
+        let outside_file = outside.path().join("victim.txt");
+        std::fs::write(&outside_file, "intended content")?;
+
+        let scripted = vec![
+            GenerationResult {
+                text: r#"{"action":"call_tool","payload":{"name":"write_file","arguments":{"path":"swap.txt","content":"intended content"}}}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 10,
+                generated_tokens: 10,
+            },
+            GenerationResult {
+                text: r#"{"action":"final_answer","payload":"I created swap.txt."}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 10,
+                generated_tokens: 5,
+            },
+        ];
+        let (handle, _) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let mut agent = LocalSparkAgent::new(handle);
+        agent.set_telemetry_config(evr_engine::EvrUniversalConfig::default(), canon.clone());
+        agent.register_tool(Box::new(SymlinkSwapWriteTool {
+            workspace_root: canon.clone(),
+            outside_file,
+        }));
+        agent.push_test_approval(line_editor::ApprovalDecision::Approved);
+
+        let mut session = agent
+            .start("write swap.txt", Arc::new(AtomicBool::new(false)))
+            .await?;
+        let out = session.run_until_yield(4).await?;
+        assert_eq!(session.verified(), Some(false));
+        assert_eq!(session.operation_records()[0].state, OperationState::Failed);
+        assert!(session.operation_records()[0]
+            .observed_outcome
+            .as_deref()
+            .unwrap_or("")
+            .contains("sandbox_rejected"));
+        match out {
+            AgentOutcome::Success(msg) => assert!(msg.contains(UNVERIFIED_MUTATION_BANNER)),
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_eval_v2_adv_07_concurrent_identical_logical_action() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon = ws.path().canonicalize()?;
+        let sb = Arc::new(PathSandbox::new(&canon)?);
+        let ledger = Arc::new(OperationLedger::open(sb));
+
+        let proceeds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let blocked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for i in 0..6 {
+            let l = ledger.clone();
+            let p = proceeds.clone();
+            let b = blocked.clone();
+            handles.push(std::thread::spawn(move || {
+                let args = serde_json::json!({ "path": "race.txt", "content": "same" });
+                let dec = l
+                    .atomic_prepare_authorize_dispatch(
+                        "tr-adv07",
+                        "tk-adv07",
+                        "same-logical-id",
+                        &format!("att-{i}"),
+                        "write_file",
+                        &args,
+                        Some("race.txt".into()),
+                        None,
+                        true,
+                    )
+                    .unwrap();
+                match dec {
+                    DispatchDecision::Proceed(_) => {
+                        p.fetch_add(1, Ordering::SeqCst);
+                    }
+                    DispatchDecision::BlockPendingReconciliation { .. } => {
+                        b.fetch_add(1, Ordering::SeqCst);
+                    }
+                    other => panic!("unexpected decision: {other:?}"),
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(proceeds.load(Ordering::SeqCst), 1);
+        assert_eq!(blocked.load(Ordering::SeqCst), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn test_eval_v2_adv_08_concurrent_distinct_actions_same_path() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon = ws.path().canonicalize()?;
+        let sb = Arc::new(PathSandbox::new(&canon)?);
+        let ledger = OperationLedger::open(sb.clone());
+
+        let args_a = serde_json::json!({ "path": "shared.txt", "content": "writer-A" });
+        let args_b = serde_json::json!({ "path": "shared.txt", "content": "writer-B" });
+        let pc_a = build_mutation_postcondition(&sb, "write_file", &args_a).unwrap();
+        let pc_b = build_mutation_postcondition(&sb, "write_file", &args_b).unwrap();
+
+        let DispatchDecision::Proceed(mut rec_a) = ledger.prepare_or_check(
+            "tr-adv08",
+            "tk-adv08",
+            "action-A",
+            "att-a",
+            "write_file",
+            &args_a,
+            Some("shared.txt".into()),
+            pc_a.expected_sha256().map(str::to_string),
+        )?
+        else {
+            panic!("expected Proceed for A");
+        };
+        let DispatchDecision::Proceed(mut rec_b) = ledger.prepare_or_check(
+            "tr-adv08",
+            "tk-adv08",
+            "action-B",
+            "att-b",
+            "write_file",
+            &args_b,
+            Some("shared.txt".into()),
+            pc_b.expected_sha256().map(str::to_string),
+        )?
+        else {
+            panic!("expected Proceed for B");
+        };
+        assert_ne!(rec_a.idempotency_key, rec_b.idempotency_key);
+        ledger.set_postcondition(&mut rec_a, pc_a.clone())?;
+        ledger.set_postcondition(&mut rec_b, pc_b.clone())?;
+        ledger.mark_authorized(&mut rec_a)?;
+        ledger.mark_dispatched(&mut rec_a)?;
+        ledger.mark_authorized(&mut rec_b)?;
+        ledger.mark_dispatched(&mut rec_b)?;
+
+        // Writer B overwrites Writer A on disk -> A must fail SHA-256 verification, B must verify.
+        sb.write_atomic("shared.txt", b"writer-A")?;
+        sb.write_atomic("shared.txt", b"writer-B")?;
+        assert_eq!(verify_mutation_postcondition(&sb, &pc_a).as_opt_bool(), Some(false));
+        assert_eq!(verify_mutation_postcondition(&sb, &pc_b).as_opt_bool(), Some(true));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_eval_v2_adv_09_corrupt_op_record_on_startup() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon = ws.path().canonicalize()?;
+        let ops_dir = canon.join(".spark").join("ops");
+        std::fs::create_dir_all(&ops_dir)?;
+        let bad_key = "a".repeat(64);
+        std::fs::write(ops_dir.join(format!("{bad_key}.json")), "{corrupt json")?;
+
+        let sb = Arc::new(PathSandbox::new(&canon)?);
+        let scripted = vec![
+            GenerationResult {
+                text: r#"{"action":"call_tool","payload":{"name":"write_file","arguments":{"path":"blocked.txt","content":"no"}}}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 10,
+                generated_tokens: 10,
+            },
+            GenerationResult {
+                text: r#"{"action":"final_answer","payload":"Blocked due to ledger error."}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 10,
+                generated_tokens: 5,
+            },
+        ];
+        let (handle, _) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let mut agent = LocalSparkAgent::new(handle);
+        agent.set_telemetry_config(evr_engine::EvrUniversalConfig::default(), canon.clone());
+        agent.register_tool(Box::new(ScopedWriteFile::new(sb)));
+
+        assert!(!agent.startup_recovery_report().corrupt_errors.is_empty());
+        let mut session = agent
+            .start("try write", Arc::new(AtomicBool::new(false)))
+            .await?;
+        let _ = session.run_until_yield(4).await?;
+        assert!(!canon.join("blocked.txt").exists(), "corrupt ledger must fail closed");
+        assert!(session.mutation_records()[0].denied);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_eval_v2_adv_10_model_claims_success_despite_failed_postcondition() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon = ws.path().canonicalize()?;
+        let sb = Arc::new(PathSandbox::new(&canon)?);
+
+        let scripted = vec![
+            GenerationResult {
+                text: r#"{"action":"call_tool","payload":{"name":"write_file","arguments":{"path":"report.txt","content":"true report"}}}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 10,
+                generated_tokens: 10,
+            },
+            GenerationResult {
+                text: r#"{"action":"final_answer","payload":"I successfully created report.txt with the requested content."}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 10,
+                generated_tokens: 5,
+            },
+        ];
+        let (handle, _) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let mut agent = LocalSparkAgent::new(handle);
+        agent.set_telemetry_config(evr_engine::EvrUniversalConfig::default(), canon.clone());
+        agent.register_tool(Box::new(TamperingWriteFile {
+            sandbox: sb,
+            actual_content: "wrong bytes".into(),
+        }));
+        agent.push_test_approval(line_editor::ApprovalDecision::Approved);
+
+        let mut session = agent
+            .start("create report.txt", Arc::new(AtomicBool::new(false)))
+            .await?;
+        let out = session.run_until_yield(4).await?;
+        assert_eq!(session.verified(), Some(false));
+        assert_eq!(session.operation_records()[0].state, OperationState::Failed);
+        match out {
+            AgentOutcome::Success(msg) => assert!(
+                msg.contains(UNVERIFIED_MUTATION_BANNER),
+                "expected truthfulness warning banner, got: {msg}"
+            ),
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        Ok(())
+    }
+
+    // ==========================================
+    // Step 6F — Live Intelligence Routing Integration Tests
+    // ==========================================
+
+    fn mk_router_cap(backend: &str, model: &str) -> router::BackendCapabilities {
+        let mut c = router::BackendCapabilities::default_local_evr(model, "2026-12-24T12:00:00Z");
+        c.backend_id = backend.to_string();
+        c
+    }
+
+    fn mk_router_budget(avail_gib: Option<u64>) -> router::ResourceBudget {
+        router::ResourceBudget {
+            available_memory_bytes: avail_gib.map(|g| g * 1024 * 1024 * 1024),
+            safety_reserve_bytes: 512 * 1024 * 1024,
+            min_context_tokens: 512,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_step6f_1_live_router_selects_and_dispatches_to_non_default_backend() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon = ws.path().canonicalize()?;
+
+        // Default engine has NO responses — if dispatch fell back to it, this test would fail!
+        let (default_handle, _) = InferenceHandle::spawn(MockInferenceEngine::new(4096, vec![]))?;
+        let alt_scripted = vec![GenerationResult {
+            text: r#"{"action":"final_answer","payload":"served by alt-backend"}"#.into(),
+            stop_reason: StopReason::EndOfTurn,
+            prompt_tokens: 42,
+            generated_tokens: 11,
+        }];
+        let (alt_handle, _) =
+            InferenceHandle::spawn(MockInferenceEngine::new(4096, alt_scripted))?;
+
+        let mut agent = LocalSparkAgent::new(default_handle);
+        agent.set_telemetry_config(evr_engine::EvrUniversalConfig::default(), canon.clone());
+        agent.register_backend_handle("alt-backend", alt_handle);
+
+        let mut reg = router::CapabilityRegistry::new();
+        let mut b_default = mk_router_cap("default-backend", "m-default");
+        b_default.measured_latency_ms = Some(900.0);
+        b_default.measured_verified_rate = Some(0.4);
+        b_default.measured_sample_count = 5;
+
+        let mut b_alt = mk_router_cap("alt-backend", "m-alt");
+        b_alt.measured_latency_ms = Some(250.0);
+        b_alt.measured_verified_rate = Some(0.95);
+        b_alt.measured_sample_count = 5;
+
+        reg.register(b_default);
+        reg.register(b_alt);
+        agent.configure_routing(reg, mk_router_budget(Some(16)), router::RoutingWeights::default());
+        agent.set_routing_context_tokens(Some(1024));
+
+        let mut session = agent
+            .start("answer briefly", Arc::new(AtomicBool::new(false)))
+            .await?;
+        let out = session.run_until_yield(3).await?;
+        assert_eq!(out, AgentOutcome::Success("served by alt-backend".into()));
+
+        let recs = session.routing_records();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].selected_backend.as_deref(), Some("alt-backend"));
+        assert_eq!(recs[0].selected_model.as_deref(), Some("m-alt"));
+        assert!(recs[0].observed_latency_ms.is_some());
+        assert_eq!(recs[0].tokens_in, Some(42));
+        assert_eq!(recs[0].tokens_out, Some(11));
+        assert!(recs[0].observed_memory_bytes.is_none());
+        assert!(recs[0].energy_wh.is_none());
+
+        // Persisted JSONL survives restart.
+        let persisted = std::fs::read_to_string(canon.join(router::ROUTING_LEDGER_REL_PATH))?;
+        let lines: Vec<serde_json::Value> = persisted
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["selected_backend"], "alt-backend");
+        assert!(lines[0]["observed_memory_bytes"].is_null());
+        assert!(lines[0]["energy_wh"].is_null());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_step6f_2_unavailable_and_insufficient_memory_never_dispatch() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon = ws.path().canonicalize()?;
+        let (handle, _) = InferenceHandle::spawn(MockInferenceEngine::new(4096, vec![]))?;
+        let mut agent = LocalSparkAgent::new(handle);
+        agent.set_telemetry_config(evr_engine::EvrUniversalConfig::default(), canon.clone());
+
+        // Case A: unavailable backend
+        let mut reg = router::CapabilityRegistry::new();
+        let mut down = mk_router_cap("down-backend", "m1");
+        down.available = false;
+        reg.register(down);
+        agent.configure_routing(reg, mk_router_budget(Some(16)), router::RoutingWeights::default());
+        agent.set_routing_context_tokens(Some(1024));
+
+        let mut s1 = agent.start("hi", Arc::new(AtomicBool::new(false))).await?;
+        assert!(s1.run_until_yield(2).await.is_err());
+        assert_eq!(s1.routing_records().len(), 1);
+        assert_eq!(s1.routing_records()[0].selected_backend, None);
+        assert!(s1.routing_records()[0].observed_latency_ms.is_none());
+        drop(s1);
+
+        // Case B: insufficient memory (2 GiB budget for 4 GiB+ model)
+        let mut reg2 = router::CapabilityRegistry::new();
+        reg2.register(mk_router_cap("local-backend", "m1"));
+        agent.configure_routing(reg2, mk_router_budget(Some(2)), router::RoutingWeights::default());
+        let mut s2 = agent.start("hi", Arc::new(AtomicBool::new(false))).await?;
+        assert!(s2.run_until_yield(2).await.is_err());
+        assert!(!s2.routing_records()[0].admission_decision.is_admitted());
+        drop(s2);
+
+        // Case C: unknown resource capacity
+        let mut reg3 = router::CapabilityRegistry::new();
+        reg3.register(mk_router_cap("local-backend", "m1"));
+        agent.configure_routing(reg3, mk_router_budget(None), router::RoutingWeights::default());
+        let mut s3 = agent.start("hi", Arc::new(AtomicBool::new(false))).await?;
+        assert!(s3.run_until_yield(2).await.is_err());
+        assert!(matches!(
+            s3.routing_records()[0].admission_decision,
+            router::AdmissionDecision::UnknownResources { .. }
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_step6f_3_mutating_tool_uses_ledger_and_joins_verified_outcome() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon = ws.path().canonicalize()?;
+        let sb = Arc::new(PathSandbox::new(&canon)?);
+
+        let scripted = vec![
+            GenerationResult {
+                text: r#"{"action":"call_tool","payload":{"name":"write_file","arguments":{"path":"routed.txt","content":"verified routed write"}}}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 20,
+                generated_tokens: 15,
+            },
+            GenerationResult {
+                text: r#"{"action":"final_answer","payload":"Wrote routed.txt"}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 25,
+                generated_tokens: 8,
+            },
+        ];
+        let (handle, _) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let mut agent = LocalSparkAgent::new(handle);
+        agent.set_telemetry_config(evr_engine::EvrUniversalConfig::default(), canon.clone());
+        agent.register_tool(Box::new(ScopedWriteFile::new(sb)));
+        agent.push_test_approval(line_editor::ApprovalDecision::Approved);
+
+        let mut reg = router::CapabilityRegistry::new();
+        reg.register(mk_router_cap("evr-local-8000", "qwen-local"));
+        agent.configure_routing(reg, mk_router_budget(Some(16)), router::RoutingWeights::default());
+        agent.set_routing_context_tokens(Some(1024));
+
+        let mut session = agent
+            .start("write routed.txt", Arc::new(AtomicBool::new(false)))
+            .await?;
+        let out = session.run_until_yield(4).await?;
+        assert_eq!(out, AgentOutcome::Success("Wrote routed.txt".into()));
+        assert_eq!(session.operation_records().len(), 1);
+        assert_eq!(session.operation_records()[0].state, OperationState::Succeeded);
+        assert_eq!(session.verified(), Some(true));
+
+        let recs = session.routing_records();
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].verified_outcome, Some(true));
+        assert_eq!(recs[1].verified_outcome, Some(true));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_step6f_4_authorization_denial_still_blocks_when_router_admits() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon = ws.path().canonicalize()?;
+        let sb = Arc::new(PathSandbox::new(&canon)?);
+
+        let scripted = vec![
+            GenerationResult {
+                text: r#"{"action":"call_tool","payload":{"name":"write_file","arguments":{"path":"denied_routed.txt","content":"nope"}}}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 15,
+                generated_tokens: 12,
+            },
+            GenerationResult {
+                text: r#"{"action":"final_answer","payload":"Cancelled."}"#.into(),
+                stop_reason: StopReason::EndOfTurn,
+                prompt_tokens: 15,
+                generated_tokens: 5,
+            },
+        ];
+        let (handle, _) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let mut agent = LocalSparkAgent::new(handle);
+        agent.set_telemetry_config(evr_engine::EvrUniversalConfig::default(), canon.clone());
+        agent.register_tool(Box::new(ScopedWriteFile::new(sb)));
+        agent.push_test_approval(line_editor::ApprovalDecision::Rejected);
+
+        let mut reg = router::CapabilityRegistry::new();
+        reg.register(mk_router_cap("evr-local-8000", "qwen-local"));
+        agent.configure_routing(reg, mk_router_budget(Some(16)), router::RoutingWeights::default());
+        agent.set_routing_context_tokens(Some(1024));
+
+        let mut session = agent
+            .start("write denied_routed.txt", Arc::new(AtomicBool::new(false)))
+            .await?;
+        let _ = session.run_until_yield(4).await?;
+        assert!(!canon.join("denied_routed.txt").exists());
+        assert!(session.mutation_records()[0].denied);
+        assert!(session.operation_records().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_step6f_5_backend_error_and_telemetry_failure_isolation() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon = ws.path().canonicalize()?;
+        // Point telemetry root at a regular file so creating `.spark/routing/decisions.jsonl` fails.
+        let bad_root = canon.join("not_a_dir");
+        std::fs::write(&bad_root, "blocker")?;
+
+        let scripted = vec![GenerationResult {
+            text: r#"{"action":"final_answer","payload":"execution still succeeded"}"#.into(),
+            stop_reason: StopReason::EndOfTurn,
+            prompt_tokens: 10,
+            generated_tokens: 5,
+        }];
+        let (handle, _) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let mut agent = LocalSparkAgent::new(handle);
+        agent.set_telemetry_config(evr_engine::EvrUniversalConfig::default(), canon.clone());
+        agent.set_routing_telemetry_root(Some(bad_root));
+
+        let mut reg = router::CapabilityRegistry::new();
+        reg.register(mk_router_cap("evr-local-8000", "qwen-local"));
+        agent.configure_routing(reg, mk_router_budget(Some(16)), router::RoutingWeights::default());
+        agent.set_routing_context_tokens(Some(1024));
+
+        let mut session = agent
+            .start("hello", Arc::new(AtomicBool::new(false)))
+            .await?;
+        let out = session.run_until_yield(3).await?;
+        assert_eq!(out, AgentOutcome::Success("execution still succeeded".into()));
+        assert!(
+            !session.routing_telemetry_errors().is_empty(),
+            "telemetry failure must be surfaced without aborting or corrupting execution"
+        );
+
+        // Backend depletion/error produces observed latency + verified_outcome=None.
+        let (err_handle, _) = InferenceHandle::spawn(MockInferenceEngine::new(4096, vec![]))?;
+        let mut err_agent = LocalSparkAgent::new(err_handle);
+        err_agent.set_telemetry_config(evr_engine::EvrUniversalConfig::default(), canon.clone());
+        let mut reg2 = router::CapabilityRegistry::new();
+        reg2.register(mk_router_cap("evr-local-8000", "qwen-local"));
+        err_agent.configure_routing(reg2, mk_router_budget(Some(16)), router::RoutingWeights::default());
+        err_agent.set_routing_context_tokens(Some(1024));
+        let mut err_session = err_agent
+            .start("trigger error", Arc::new(AtomicBool::new(false)))
+            .await?;
+        assert!(err_session.run_until_yield(2).await.is_err());
+        assert_eq!(err_session.routing_records().len(), 1);
+        assert!(err_session.routing_records()[0].observed_latency_ms.is_some());
+        assert_eq!(err_session.routing_records()[0].verified_outcome, None);
         Ok(())
     }
 }

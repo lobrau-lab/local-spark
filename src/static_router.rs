@@ -173,6 +173,9 @@ impl StaticDecisionRouter {
 
     /// Evaluates the deterministic if/elif cascade against a raw user prompt.
     /// Returns `Some(StaticRuleMatch)` if handled without LLM, or `None` to escalate to inference.
+    // SHORTCUT:
+    // Ceiling: Exact/prefix/substring rule matching is brittle on paraphrased queries.
+    // Upgrade path: Add optional regex or embedding fallback only when measured rule-miss rates justify it.
     pub fn evaluate(&mut self, prompt: &str) -> Option<StaticRuleMatch> {
         let norm = prompt.trim().to_ascii_lowercase();
         if norm.is_empty() {
@@ -470,6 +473,9 @@ impl SkillRegistry {
     }
 
     /// Returns at most `max_skills` matched skill hints for a given prompt.
+    // SHORTCUT:
+    // Ceiling: Naive keyword matching with a flat two-skill cap can collide on shared words or miss synonyms.
+    // Upgrade path: Switch to tag-based scoring when the skill catalog grows past ~20 skills.
     pub fn match_for_prompt(&self, prompt: &str, max_skills: usize) -> Option<String> {
         let norm = prompt.to_ascii_lowercase();
         if norm.trim().is_empty() || max_skills == 0 {

@@ -463,11 +463,7 @@ pub fn render_final_answer(raw_or_payload: &str, trace_id: &str, debug_mode: boo
     if !debug_mode {
         clean_text
     } else {
-        let short_trace = if trace_id.len() >= 8 {
-            &trace_id[..8]
-        } else {
-            trace_id
-        };
+        let short_trace: String = trace_id.chars().take(8).collect();
         format!("{clean_text}\n\nAction: {action_name}\nTrace: {short_trace}")
     }
 }
@@ -733,12 +729,10 @@ pub fn render_status_bar(snap: &StatusBarSnapshot) -> String {
         .power_watts
         .map(|v| format!("{:.0}W", v))
         .unwrap_or_else(|| "—".to_string());
-    let short_trace = if snap.trace_id.len() >= 8 {
-        &snap.trace_id[..8]
-    } else if snap.trace_id.is_empty() {
-        "—"
+    let short_trace = if snap.trace_id.is_empty() {
+        "—".to_string()
     } else {
-        &snap.trace_id
+        snap.trace_id.chars().take(8).collect()
     };
     let state = if snap.state_label.is_empty() {
         "IDLE"
@@ -750,6 +744,114 @@ pub fn render_status_bar(snap: &StatusBarSnapshot) -> String {
         "SPARK // FORGE │ {conn} │ {state} │ {} │ {tps} │ {ttft} │ {itl} │ {ram} │ {watts} │ trace {short_trace}",
         snap.model
     )
+}
+
+/// Zero-dependency Unicode terminal column width estimate.
+/// Treats combining marks as width 0, wide East Asian/Fullwidth and common emoji blocks as width 2,
+/// and standard printable glyphs as width 1.
+pub fn display_width_char(c: char) -> usize {
+    let cp = c as u32;
+    if cp == 0 || cp < 0x20 || (0x7f..=0x9f).contains(&cp) {
+        return 0;
+    }
+    // Combining diacritical marks / variation selectors / zero-width joiners
+    if (0x0300..=0x036f).contains(&cp)
+        || (0x1ab0..=0x1aff).contains(&cp)
+        || (0x1dc0..=0x1dff).contains(&cp)
+        || (0x200b..=0x200f).contains(&cp)
+        || (0x20d0..=0x20ff).contains(&cp)
+        || (0xfe00..=0xfe0f).contains(&cp)
+        || (0xfe20..=0xfe2f).contains(&cp)
+        || (0xe0100..=0xe01ef).contains(&cp)
+    {
+        return 0;
+    }
+    // East Asian Wide / Fullwidth & common emoji / symbol ranges
+    if (0x1100..=0x115f).contains(&cp)
+        || (0x2329..=0x232a).contains(&cp)
+        || (0x2600..=0x26ff).contains(&cp)
+        || (0x2700..=0x27bf).contains(&cp)
+        || (0x2e80..=0x303e).contains(&cp)
+        || (0x3040..=0xa4cf).contains(&cp)
+        || (0xac00..=0xd7a3).contains(&cp)
+        || (0xf900..=0xfaff).contains(&cp)
+        || (0xfe10..=0xfe19).contains(&cp)
+        || (0xfe30..=0xfe6f).contains(&cp)
+        || (0xff01..=0xff60).contains(&cp)
+        || (0xffe0..=0xffe6).contains(&cp)
+        || (0x1f000..=0x1faff).contains(&cp)
+        || (0x20000..=0x3fffd).contains(&cp)
+    {
+        return 2;
+    }
+    1
+}
+
+/// Computes terminal display column width for `s`, ignoring CSI ANSI escape sequences.
+pub fn display_width(s: &str) -> usize {
+    let mut width = 0usize;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            while let Some(ec) = chars.next() {
+                if ('@'..='~').contains(&ec) {
+                    break;
+                }
+            }
+            continue;
+        }
+        width += display_width_char(c);
+    }
+    width
+}
+
+/// Truncates `s` to fit strictly within `max_cols` terminal display columns.
+/// Appends `…` when truncated and never splits a UTF-8 code point.
+pub fn clip_display_width(s: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    if display_width(s) <= max_cols {
+        return s.to_string();
+    }
+    let target = max_cols.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0usize;
+    for c in s.chars() {
+        let w = display_width_char(c);
+        if used + w > target {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+/// Wraps a plain-text line to strictly fit within `max_cols` terminal display columns.
+pub fn wrap_plain_display_width(line: &str, max_cols: usize) -> Vec<String> {
+    let budget = max_cols.max(8);
+    if line.is_empty() {
+        return vec![String::new()];
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+    for c in line.chars() {
+        let cw = display_width_char(c);
+        if cur_w + cw > budget && !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+            cur_w = 0;
+        }
+        cur.push(c);
+        cur_w += cw;
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 /// Renders the status bar fit strictly within `max_cols` so narrow terminals never wrap onto row 2.
@@ -769,18 +871,43 @@ pub fn render_status_bar_for_width(
             .tok_per_sec
             .map(|v| format!("{v:.1}t/s"))
             .unwrap_or_else(|| "—".to_string());
-        format!("SPARK │ {conn} │ {state} │ {} │ {tps}", snap.model)
+        format!("SPARK // FORGE │ {conn} │ {state} │ {} │ {tps}", snap.model)
     } else {
         render_status_bar(snap)
     };
     let budget = max_cols.saturating_sub(2).max(12);
-    if raw.chars().count() <= budget {
-        raw
-    } else {
-        let mut clipped: String = raw.chars().take(budget.saturating_sub(1)).collect();
-        clipped.push('…');
-        clipped
+    clip_display_width(&raw, budget)
+}
+
+static ACTIVE_VIEWPORT: std::sync::Mutex<Option<std::sync::Arc<std::sync::Mutex<TerminalViewport>>>> =
+    std::sync::Mutex::new(None);
+
+/// Registers the active alt-screen viewport so diagnostics never stomp over status bars.
+pub fn register_active_viewport(vp: std::sync::Arc<std::sync::Mutex<TerminalViewport>>) {
+    if let Ok(mut guard) = ACTIVE_VIEWPORT.lock() {
+        *guard = Some(vp);
     }
+}
+
+/// Clears the active alt-screen viewport diagnostic sink on exit/restore.
+pub fn clear_active_viewport() {
+    if let Ok(mut guard) = ACTIVE_VIEWPORT.lock() {
+        *guard = None;
+    }
+}
+
+/// Emits a diagnostic line through `TerminalViewport` while alt-screen mode is active,
+/// falling back to stderr (`eprintln!`) otherwise.
+pub fn emit_diagnostic(msg: &str) {
+    if let Ok(guard) = ACTIVE_VIEWPORT.lock() {
+        if let Some(ref vp_arc) = *guard {
+            if let Ok(mut vp) = vp_arc.lock() {
+                vp.push_block(msg);
+                return;
+            }
+        }
+    }
+    eprintln!("{msg}");
 }
 
 // ============================================================================
