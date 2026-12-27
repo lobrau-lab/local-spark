@@ -1106,8 +1106,15 @@ impl InferenceEngine for EvrUniversalEngine {
     }
 
     fn reset(&mut self) {
+        static RESET_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         self.messages.clear();
         self.n_past = 0;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let seq = RESET_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.cfg.session_id = format!("spark_sess_{now_ms}_{seq}");
     }
 
     fn update_config(&mut self, session_id: String, task_id: String, trace_id: String) {
