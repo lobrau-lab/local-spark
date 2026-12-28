@@ -149,6 +149,8 @@ pub enum SparkCommand {
     Memory(String),
     Router(String),
     Skills(String),
+    Reference { cmd: String, query: String },
+    LookupHud(String),
     // Preserved existing Spark commands
     Rules,
     Context,
@@ -207,6 +209,12 @@ pub fn parse_operator_command(input: &str) -> Option<SparkCommand> {
         "/memory" => Some(SparkCommand::Memory(rest)),
         "/router" => Some(SparkCommand::Router(rest)),
         "/skills" => Some(SparkCommand::Skills(rest)),
+        "/define" => Some(SparkCommand::Reference { cmd: "define".into(), query: rest }),
+        "/thesaurus" => Some(SparkCommand::Reference { cmd: "thesaurus".into(), query: rest }),
+        "/webster" => Some(SparkCommand::Reference { cmd: "webster".into(), query: rest }),
+        "/wiki" => Some(SparkCommand::Reference { cmd: "wiki".into(), query: rest }),
+        "/dicts" => Some(SparkCommand::Reference { cmd: "dicts".into(), query: String::new() }),
+        "/lookup-hud" => Some(SparkCommand::LookupHud(rest)),
         "/rules" => Some(SparkCommand::Rules),
         "/context" => Some(SparkCommand::Context),
         "/probe" => Some(SparkCommand::Probe),
@@ -1671,6 +1679,20 @@ mod tests {
         assert_eq!(
             parse_operator_command("/skills"),
             Some(SparkCommand::Skills(String::new()))
+        );
+        assert_eq!(
+            parse_operator_command("/define serendipity"),
+            Some(SparkCommand::Reference {
+                cmd: "define".into(),
+                query: "serendipity".into()
+            })
+        );
+        assert_eq!(
+            parse_operator_command("/webster serendipity"),
+            Some(SparkCommand::Reference {
+                cmd: "webster".into(),
+                query: "serendipity".into()
+            })
         );
 
         assert_eq!(DockMode::Fixed.next(), DockMode::Compact);

@@ -4379,6 +4379,11 @@ fn format_spark_help() -> String {
         ("/rules", "RuleCore policy"),
         ("/router", "0-LLM if cascade"),
         ("/skills", "on-demand micro-skills"),
+        ("/define <w>", "Dictionary.app + spell"),
+        ("/thesaurus <w>", "Oxford Thesaurus"),
+        ("/webster <w>", "Webster 1913 offline"),
+        ("/wiki <t>", "Wikipedia summary"),
+        ("/lookup-hud", "SwiftUI Reference HUD"),
         ("/probe", "prompt-free probe"),
         ("/quit", "close spark"),
     ];
@@ -5512,6 +5517,72 @@ async fn main() -> Result<()> {
                             }
                         }
                         Err(_) => ui_out(&ui::render_evr_unavailable(&evr_cfg.base_url)),
+                    }
+                }
+                ui::SparkCommand::Reference { cmd, query } => {
+                    if cmd != "dicts" && query.trim().is_empty() {
+                        ui_out(&format!("  Usage: /{cmd} <word or phrase>"));
+                    } else {
+                        let script = "/Users/tk/projects/evr-universe/evr/reference_lookup.py";
+                        let mut proc = std::process::Command::new("/usr/bin/python3");
+                        proc.arg(script).arg(&cmd);
+                        let q_trim = query.trim();
+                        if cmd == "define" && q_trim.to_ascii_lowercase().starts_with("--dict ") {
+                            let after = q_trim[7..].trim();
+                            if let Some(quote) = after.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                                if let Some(end_idx) = after[1..].find(quote) {
+                                    let d_name = &after[1..1 + end_idx];
+                                    let rem = after[2 + end_idx..].trim();
+                                    proc.arg("--dict").arg(d_name).arg(rem);
+                                } else {
+                                    proc.arg(q_trim);
+                                }
+                            } else {
+                                let mut sp = after.splitn(2, char::is_whitespace);
+                                let d_name = sp.next().unwrap_or("");
+                                let rem = sp.next().unwrap_or("").trim();
+                                if !d_name.is_empty() && !rem.is_empty() {
+                                    proc.arg("--dict").arg(d_name).arg(rem);
+                                } else {
+                                    proc.arg(q_trim);
+                                }
+                            }
+                        } else if !q_trim.is_empty() {
+                            proc.arg(q_trim);
+                        }
+                        match proc.output() {
+                            Ok(out) => {
+                                let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                                if text.is_empty() {
+                                    ui_out(&format!("  (no {cmd} entry found for '{q_trim}')"));
+                                } else {
+                                    for ln in text.lines() {
+                                        ui_out(&format!("  {ln}"));
+                                    }
+                                }
+                            }
+                            Err(e) => ui_out(&format!("  Reference lookup failed: {e}")),
+                        }
+                    }
+                }
+                ui::SparkCommand::LookupHud(initial_q) => {
+                    let candidates = [
+                        "/Users/tk/projects/NOVA/NOVA-SWIFT/.build/release/nova-lookup-hud",
+                        "/Users/tk/projects/NOVA/NOVA-SWIFT/.build/debug/nova-lookup-hud",
+                    ];
+                    if let Some(bin) = candidates.iter().find(|p| std::path::Path::new(p).is_file()) {
+                        let mut cmd = std::process::Command::new(bin);
+                        let q = initial_q.trim();
+                        if !q.is_empty() {
+                            cmd.arg("--query").arg(q);
+                        }
+                        cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+                        match cmd.spawn() {
+                            Ok(_) => ui_out("  Launched native macOS SwiftUI Reference Lookup HUD."),
+                            Err(e) => ui_out(&format!("  Failed to launch Reference Lookup HUD: {e}")),
+                        }
+                    } else {
+                        ui_out("  nova-lookup-hud binary not built yet (build in NOVA/NOVA-SWIFT).");
                     }
                 }
                 ui::SparkCommand::Unknown(bad) => {
