@@ -2,6 +2,7 @@
 name = "local-spark-agent"
 version = "0.4.1"
 edition = "2021"
+license = "Apache-2.0"
 
 [dependencies]
 tokio = { version = "1.38", features = ["full"] }
