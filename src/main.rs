@@ -4583,6 +4583,24 @@ fn open_oneshot_session_store(
     session_store::SessionStore::new(dir, cfg.session_id.clone(), cfg.auth_token.clone()).ok()
 }
 
+fn record_oneshot_failure(
+    store: &mut Option<session_store::SessionStore>,
+    cfg: &evr_engine::EvrUniversalConfig,
+    err: &anyhow::Error,
+    session: Option<&Session<'_>>,
+) {
+    if let Some(store) = store.as_mut() {
+        persist_oneshot_record(
+            store,
+            cfg,
+            "assistant",
+            &format!("[Failed] {err}"),
+            session,
+        );
+        eprintln!("Session log: {}", store.file_path().display());
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
@@ -4609,7 +4627,13 @@ async fn main() -> Result<()> {
             persist_oneshot_record(store, &evr_cfg, "user", &goal, None);
         }
         let (agent, _worker) =
-            build_agent_for_config(&evr_cfg, &sandbox, &canon_ws, use_os_sandbox)?;
+            match build_agent_for_config(&evr_cfg, &sandbox, &canon_ws, use_os_sandbox) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    record_oneshot_failure(&mut oneshot_store, &evr_cfg, &e, None);
+                    return Err(e);
+                }
+            };
         evr_engine::EvrUniversalEngine::publish_event(
             &evr_cfg,
             "task.started",
@@ -4620,7 +4644,13 @@ async fn main() -> Result<()> {
             serde_json::json!({"workspace": canon_ws.display().to_string()}),
         );
         let cancel = Arc::new(AtomicBool::new(false));
-        let mut session = agent.start(&goal, cancel).await?;
+        let mut session = match agent.start(&goal, cancel).await {
+            Ok(session) => session,
+            Err(e) => {
+                record_oneshot_failure(&mut oneshot_store, &evr_cfg, &e, None);
+                return Err(e);
+            }
+        };
         match session.run_until_yield(10).await {
             Ok(AgentOutcome::NeedsClarification(q)) => {
                 if let Some(store) = oneshot_store.as_mut() {
@@ -4674,16 +4704,7 @@ async fn main() -> Result<()> {
                     session.verified(),
                     session.verifier_name(),
                 );
-                if let Some(store) = oneshot_store.as_mut() {
-                    persist_oneshot_record(
-                        store,
-                        &evr_cfg,
-                        "assistant",
-                        &format!("[Failed] {e}"),
-                        Some(&session),
-                    );
-                    eprintln!("Session log: {}", store.file_path().display());
-                }
+                record_oneshot_failure(&mut oneshot_store, &evr_cfg, &e, Some(&session));
                 return Err(e);
             }
         }
@@ -7783,6 +7804,40 @@ mod tests {
             Some(store.session_dir()),
             "one-shot log should live in the resolved session directory"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_oneshot_session_log_records_early_setup_failure() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon_ws = ws.path().canonicalize()?;
+        let cfg = evr_engine::EvrUniversalConfig {
+            session_id: "session-2026-12-30-earlyfail".into(),
+            model: "evr-qwen".into(),
+            trace_id: "earlyfail0123456789abcdef01234567".into(),
+            auth_token: None,
+            ..Default::default()
+        };
+
+        let mut store = open_oneshot_session_store(&cfg, &canon_ws);
+        persist_oneshot_record(
+            store.as_mut().expect("one-shot session store should open"),
+            &cfg,
+            "user",
+            "Summarize the attached README excerpt in exactly 3 bullet points.",
+            None,
+        );
+        let err = anyhow!("Failed to reset inference engine");
+        record_oneshot_failure(&mut store, &cfg, &err, None);
+
+        let path = store
+            .as_ref()
+            .expect("store remains open after recording failure")
+            .file_path()
+            .to_path_buf();
+        let raw = std::fs::read_to_string(path)?;
+        assert!(raw.contains("Summarize the attached README excerpt"));
+        assert!(raw.contains("[Failed] Failed to reset inference engine"));
         Ok(())
     }
 
