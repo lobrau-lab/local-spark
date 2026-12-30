@@ -41,11 +41,7 @@ export SPARK_SESSION_DIR="${SPARK_SESSION_DIR:-.spark/sessions}"
 export SPARK_HISTORY_FILE="${SPARK_HISTORY_FILE:-.spark/history}"
 
 if [ -z "${EVR_MODEL:-}" ]; then
-    if [ "${EVR_NATIVE_MLX:-0}" = "1" ]; then
-        export EVR_MODEL="mlx/evr-qwen"
-    else
-        export EVR_MODEL="EVR-LUNI"
-    fi
+    export EVR_MODEL="evr-qwen"
 fi
 
 # 3. Verify auth-token file exists and has safe permissions (<= 0600) unless EVR_AUTH_TOKEN is set

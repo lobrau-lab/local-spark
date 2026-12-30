@@ -1707,15 +1707,15 @@ mod tests {
 
         assert_eq!(
             crate::evr_engine::resolve_default_model(None, Some("1")),
-            "mlx/evr-qwen"
+            "evr-qwen"
         );
         assert_eq!(
             crate::evr_engine::resolve_default_model(None, Some("0")),
-            "EVR-LUNI"
+            "evr-qwen"
         );
         assert_eq!(
             crate::evr_engine::resolve_default_model(None, None),
-            "EVR-LUNI"
+            "evr-qwen"
         );
         assert_eq!(
             crate::evr_engine::resolve_default_model(Some("gguf/gemma-3-12b"), Some("1")),
