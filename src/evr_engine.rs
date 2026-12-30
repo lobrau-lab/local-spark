@@ -532,11 +532,11 @@ impl EvrUniversalEngine {
             return format!(
                 "{} | evrd: offline | trace={}",
                 cfg.model,
-                &cfg.trace_id[..8]
+                cfg.trace_id.chars().take(8).collect::<String>()
             );
         };
         let Ok(val) = resp.into_json::<Value>() else {
-            return format!("{} | evrd: ok | trace={}", cfg.model, &cfg.trace_id[..8]);
+            return format!("{} | evrd: ok | trace={}", cfg.model, cfg.trace_id.chars().take(8).collect::<String>());
         };
         Self::format_forge_strip(cfg, &val, true)
     }

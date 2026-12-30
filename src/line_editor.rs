@@ -1074,13 +1074,13 @@ pub fn visible_char_width(s: &str) -> usize {
     let mut in_esc = false;
     for ch in s.chars() {
         if in_esc {
-            if ('@'..='~').contains(&ch) {
+            if ('@'..='~').contains(&ch) && ch != '[' {
                 in_esc = false;
             }
         } else if ch == '\x1b' {
             in_esc = true;
         } else {
-            count += 1;
+            count += crate::ui::display_width_char(ch);
         }
     }
     count

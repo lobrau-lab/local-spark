@@ -262,7 +262,7 @@ pub fn percent_decode(input: &str) -> String {
             out.push(b' ');
             i += 1;
         } else if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = &input[i + 1..i + 3];
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
             if let Ok(val) = u8::from_str_radix(hex, 16) {
                 out.push(val);
                 i += 3;
