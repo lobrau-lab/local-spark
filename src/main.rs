@@ -4393,7 +4393,7 @@ fn format_spark_help() -> String {
         ("/quit", "close spark"),
     ];
     let term_cols = ui::terminal_size().0;
-    let rows: Vec<String> = if term_cols >= 74 {
+    let rows: Vec<String> = if term_cols >= 78 {
         entries
             .chunks(2)
             .map(|pair| {
@@ -4735,16 +4735,12 @@ async fn main() -> Result<()> {
         &evr_cfg,
         &agent.context_summary(),
     ));
-    ui_out(&ui::render_startup_summary(&ui::StartupSummary {
-        endpoint: &evr_cfg.base_url,
-        model: &evr_cfg.model,
-        native_mode_label: &native_mode_label,
-        tools: &tool_names,
-        export_dir: &export_dir_str,
-        session_dir: &session_dir_str,
-        history_file: &history_path_str,
-        readiness_label: &readiness_label,
-    }));
+    ui_out(&format!(
+        "  endpoint {} · {} tools · session/export paths: /config · commands: /help",
+        evr_cfg.base_url,
+        tool_names.len()
+    ));
+    let _ = (&native_mode_label, &export_dir_str, &session_dir_str, &history_path_str, &readiness_label);
 
     let mut sigint_stream =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
@@ -5555,7 +5551,21 @@ async fn main() -> Result<()> {
                         } else if !q_trim.is_empty() {
                             proc.arg(q_trim);
                         }
-                        match proc.output() {
+                        proc.env_remove("EVR_AUTH_TOKEN").env_remove("EVR_API_KEY");
+                        proc.stdin(std::process::Stdio::null());
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(proc.output());
+                        });
+                        let outcome = rx
+                            .recv_timeout(std::time::Duration::from_secs(12))
+                            .unwrap_or_else(|_| {
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "timed out after 12s",
+                                ))
+                            });
+                        match outcome {
                             Ok(out) => {
                                 let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
                                 if text.is_empty() {
