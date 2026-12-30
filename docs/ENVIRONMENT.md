@@ -28,11 +28,11 @@ Local Spark separates dependencies cleanly across four runtime classes so no mon
 | `EVR_URL` / `EVR_BASE_URL` | `http://127.0.0.1:8080` | Loopback `evrd` gateway URL. Keep bound to `127.0.0.1` unless behind mutually authenticated TLS. |
 | `EVR_AUTH_TOKEN_FILE` | `$HOME/.evr/auth_token` | File containing bearer token for `evrd`. Refused at startup if group/world permissions are non-zero (`> 0600`). |
 | `EVR_AUTH_TOKEN` | _(unset)_ | Optional in-memory bearer token override. Never persisted to `.spark/history`, `.spark/sessions/`, or `/export` files. |
-| `EVR_NATIVE_MLX` | `0` (`1` in `.spark/env.example`) | When `1` and `EVR_MODEL` is unset, defaults Spark to `mlx/evr-qwen`. When `0` and `EVR_MODEL` is unset, preserves `EVR-LUNI`. |
-| `EVR_MODEL` | `mlx/evr-qwen` (if `EVR_NATIVE_MLX=1`) else `EVR-LUNI` | Requested model ID. Verified against `/v1/models` compatibility; Spark never silently substitutes another model. |
+| `EVR_NATIVE_MLX` | `0` (`1` in `.spark/env.example`) | Client hint that native MLX `evrd` was requested. Does not change the default model id. |
+| `EVR_MODEL` | `evr-qwen` | Requested model ID advertised by local `evrd` `/v1/models`. Verified against `/v1/models` compatibility; Spark never silently substitutes another model. Use this exact id (`mlx/evr-qwen` is not advertised). |
 | `SPARK_EXPORT_DIR` | `/Users/tk/projects/spark-exports` | Confined destination for `/export`. Path traversal (`..`, `/`), symlinks, and silent overwrites are rejected; files written `0600` with secrets redacted. |
 | `SPARK_TOOLS_DIR` | `/Users/tk/projects/spark-tools` | External directory for `create_tool` / `/tools` manifests, scripts, and outputs so generated tools never pollute git. |
-| `SPARK_SESSION_DIR` | `.spark/sessions` | Append-only per-session JSONL directory (`0600`, secret-redacted, gitignored). |
+| `SPARK_SESSION_DIR` | `.spark/sessions` | Append-only per-session JSONL directory (`0600`, secret-redacted, gitignored). Written for both REPL and one-shot runs. |
 | `SPARK_HISTORY_FILE` | `.spark/history` | Persistent raw-mode command/prompt history (`0600`, max 500 entries, secret lines skipped, gitignored). |
 | `SPARK_SEARCH_TIMEOUT_SECS` | `8` | Per-attempt HTTP timeout (clamped `1..=30`s) for `/search` and `web_search`. |
 | `SPARK_SEARCH_ENDPOINT` | _(unset)_ | Optional custom JSON search backend URL (e.g. local SearXNG). |

@@ -48,18 +48,21 @@ pub fn resolve_evr_home() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".evr"))
 }
 
+/// Canonical default model id advertised by local `evrd` (`/v1/models`).
+pub const DEFAULT_EVR_MODEL: &str = "evr-qwen";
+
 /// Resolves the startup model deterministically:
 /// 1. Explicit `EVR_MODEL` always wins (never silently overridden).
-/// 2. When `EVR_NATIVE_MLX=1`, defaults to `mlx/evr-qwen`.
-/// 3. Otherwise preserves the existing `EVR-LUNI` default.
-pub fn resolve_default_model(evr_model: Option<&str>, evr_native_mlx: Option<&str>) -> String {
+/// 2. Otherwise defaults to [`DEFAULT_EVR_MODEL`] (`evr-qwen`).
+///
+/// `EVR_NATIVE_MLX` still describes the server runtime; it does not change the
+/// advertised model id. The historical `mlx/evr-qwen` alias is not a default
+/// because local `evrd` does not advertise that name.
+pub fn resolve_default_model(evr_model: Option<&str>, _evr_native_mlx: Option<&str>) -> String {
     if let Some(m) = evr_model.map(str::trim).filter(|s| !s.is_empty()) {
         return m.to_string();
     }
-    if evr_native_mlx.map(str::trim) == Some("1") {
-        return "mlx/evr-qwen".to_string();
-    }
-    "EVR-LUNI".to_string()
+    DEFAULT_EVR_MODEL.to_string()
 }
 
 /// Resolves the startup EVR endpoint (`EVR_BASE_URL`, then `EVR_URL`, then local default).
@@ -536,7 +539,11 @@ impl EvrUniversalEngine {
             );
         };
         let Ok(val) = resp.into_json::<Value>() else {
-            return format!("{} | evrd: ok | trace={}", cfg.model, cfg.trace_id.chars().take(8).collect::<String>());
+            return format!(
+                "{} | evrd: ok | trace={}",
+                cfg.model,
+                cfg.trace_id.chars().take(8).collect::<String>()
+            );
         };
         Self::format_forge_strip(cfg, &val, true)
     }
@@ -1183,6 +1190,29 @@ pub fn check_stream_schema_guard(accumulated: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_resolve_default_model_uses_advertised_evr_qwen() {
+        assert_eq!(DEFAULT_EVR_MODEL, "evr-qwen");
+        assert_eq!(resolve_default_model(None, None), "evr-qwen");
+        assert_eq!(resolve_default_model(None, Some("0")), "evr-qwen");
+        assert_eq!(resolve_default_model(None, Some("1")), "evr-qwen");
+        assert_eq!(
+            resolve_default_model(Some("  "), Some("1")),
+            "evr-qwen",
+            "blank EVR_MODEL must fall through to the advertised default"
+        );
+        assert_eq!(
+            resolve_default_model(Some("EVR-LUNI"), Some("1")),
+            "EVR-LUNI",
+            "explicit EVR_MODEL always wins"
+        );
+        assert_eq!(
+            resolve_default_model(Some("mlx/evr-qwen"), None),
+            "mlx/evr-qwen",
+            "explicit EVR_MODEL is never rewritten"
+        );
+    }
 
     #[test]
     fn test_auth_endpoint_guard_and_escape_chatml() {

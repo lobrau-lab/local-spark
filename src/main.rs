@@ -2892,6 +2892,15 @@ impl<'a> Session<'a> {
         &self.mutation_records
     }
 
+    fn active_model_name(&self) -> String {
+        self.agent
+            .evr_cfg
+            .as_ref()
+            .map(|c| c.model.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| "unknown".to_string())
+    }
+
     fn set_tool_observation(&mut self, tool_call_id: &str, tool_name: &str, observation: &str) {
         let envelope = serde_json::json!({
             "tool_call_id": tool_call_id,
@@ -2920,8 +2929,9 @@ impl<'a> Session<'a> {
 
             let state_hash = sandbox_cmd::sha256_hex(self.next_user_delta.as_bytes());
             if !self.seen_state_hashes.insert(state_hash.clone()) {
-                return Err(anyhow!(
-                    "Loop breaker triggered: repeated session state hash {state_hash}"
+                return Err(loop_breaker_stuck_error(
+                    &self.active_model_name(),
+                    &format!("repeated session state hash {state_hash}"),
                 ));
             }
 
@@ -3149,10 +3159,12 @@ impl<'a> Session<'a> {
                         repeated_tool_count = 1;
                     }
                     if repeated_tool_count >= MAX_REPEATED_TOOL_CALLS {
-                        return Err(anyhow!(
-                            "Loop breaker triggered: tool '{}' called {} times consecutively with identical arguments",
-                            tool_call.name,
-                            repeated_tool_count
+                        return Err(loop_breaker_stuck_error(
+                            &self.active_model_name(),
+                            &format!(
+                                "tool '{}' called {} times consecutively with identical arguments",
+                                tool_call.name, repeated_tool_count
+                            ),
                         ));
                     }
 
@@ -4526,6 +4538,69 @@ where
     }
 }
 
+/// User-facing loop-breaker error: names the stuck model and frames this as a
+/// model problem rather than a Spark crash.
+pub fn loop_breaker_stuck_error(model: &str, detail: &str) -> anyhow::Error {
+    anyhow!(
+        "Loop breaker triggered: model '{model}' got stuck repeating itself ({detail}). This is a model problem, not a Spark crash. Try another model."
+    )
+}
+
+/// One-shot stdout label. Means the agent loop finished, not that the answer was graded.
+pub fn format_oneshot_completed(ans: &str) -> String {
+    format!("[Completed]: {ans}")
+}
+
+fn persist_oneshot_record(
+    store: &mut session_store::SessionStore,
+    cfg: &evr_engine::EvrUniversalConfig,
+    role: &str,
+    content: &str,
+    session: Option<&Session<'_>>,
+) {
+    let _ = store.append(session_store::SessionRecord {
+        timestamp: session_store::now_iso_utc(),
+        session_id: cfg.session_id.clone(),
+        job_id: None,
+        role: role.to_string(),
+        content: content.to_string(),
+        model: cfg.model.clone(),
+        trace_id: cfg.trace_id.clone(),
+        finish_reason: session.and_then(|s| s.last_finish_reason().map(str::to_string)),
+        prompt_tokens: session.and_then(|s| s.last_prompt_tokens()),
+        completion_tokens: session.and_then(|s| s.last_completion_tokens()),
+        tools: session
+            .map(|s| s.recorded_tools().to_vec())
+            .unwrap_or_default(),
+    });
+}
+
+fn open_oneshot_session_store(
+    cfg: &evr_engine::EvrUniversalConfig,
+    workspace: &Path,
+) -> Option<session_store::SessionStore> {
+    let dir = session_store::SessionStore::resolve_default_dir(workspace);
+    session_store::SessionStore::new(dir, cfg.session_id.clone(), cfg.auth_token.clone()).ok()
+}
+
+fn record_oneshot_failure(
+    store: &mut Option<session_store::SessionStore>,
+    cfg: &evr_engine::EvrUniversalConfig,
+    err: &anyhow::Error,
+    session: Option<&Session<'_>>,
+) {
+    if let Some(store) = store.as_mut() {
+        persist_oneshot_record(
+            store,
+            cfg,
+            "assistant",
+            &format!("[Failed] {err}"),
+            session,
+        );
+        eprintln!("Session log: {}", store.file_path().display());
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
@@ -4546,8 +4621,19 @@ async fn main() -> Result<()> {
 
     if !force_repl {
         let goal = raw_args.join(" ");
+        evr_cfg.session_id = session_store::generate_session_id(&evr_cfg.trace_id);
+        let mut oneshot_store = open_oneshot_session_store(&evr_cfg, &canon_ws);
+        if let Some(store) = oneshot_store.as_mut() {
+            persist_oneshot_record(store, &evr_cfg, "user", &goal, None);
+        }
         let (agent, _worker) =
-            build_agent_for_config(&evr_cfg, &sandbox, &canon_ws, use_os_sandbox)?;
+            match build_agent_for_config(&evr_cfg, &sandbox, &canon_ws, use_os_sandbox) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    record_oneshot_failure(&mut oneshot_store, &evr_cfg, &e, None);
+                    return Err(e);
+                }
+            };
         evr_engine::EvrUniversalEngine::publish_event(
             &evr_cfg,
             "task.started",
@@ -4558,9 +4644,26 @@ async fn main() -> Result<()> {
             serde_json::json!({"workspace": canon_ws.display().to_string()}),
         );
         let cancel = Arc::new(AtomicBool::new(false));
-        let mut session = agent.start(&goal, cancel).await?;
+        let mut session = match agent.start(&goal, cancel).await {
+            Ok(session) => session,
+            Err(e) => {
+                record_oneshot_failure(&mut oneshot_store, &evr_cfg, &e, None);
+                return Err(e);
+            }
+        };
         match session.run_until_yield(10).await {
-            Ok(AgentOutcome::NeedsClarification(q)) => println!("[Clarification]: {q}"),
+            Ok(AgentOutcome::NeedsClarification(q)) => {
+                if let Some(store) = oneshot_store.as_mut() {
+                    persist_oneshot_record(
+                        store,
+                        &evr_cfg,
+                        "assistant",
+                        &format!("[Clarification]: {q}"),
+                        Some(&session),
+                    );
+                }
+                println!("[Clarification]: {q}");
+            }
             Ok(AgentOutcome::Success(ans)) => {
                 evr_engine::EvrUniversalEngine::publish_event(
                     &evr_cfg,
@@ -4577,9 +4680,23 @@ async fn main() -> Result<()> {
                     session.verified(),
                     session.verifier_name(),
                 );
-                println!("[Success]: {ans}");
+                if let Some(store) = oneshot_store.as_mut() {
+                    persist_oneshot_record(store, &evr_cfg, "assistant", &ans, Some(&session));
+                }
+                println!("{}", format_oneshot_completed(&ans));
             }
-            Ok(AgentOutcome::Cancelled) => println!("[Cancelled]"),
+            Ok(AgentOutcome::Cancelled) => {
+                if let Some(store) = oneshot_store.as_mut() {
+                    persist_oneshot_record(
+                        store,
+                        &evr_cfg,
+                        "assistant",
+                        "[Cancelled]",
+                        Some(&session),
+                    );
+                }
+                println!("[Cancelled]");
+            }
             Err(e) => {
                 evr_engine::EvrUniversalEngine::publish_outcome(
                     &evr_cfg,
@@ -4587,6 +4704,7 @@ async fn main() -> Result<()> {
                     session.verified(),
                     session.verifier_name(),
                 );
+                record_oneshot_failure(&mut oneshot_store, &evr_cfg, &e, Some(&session));
                 return Err(e);
             }
         }
@@ -7567,10 +7685,159 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let mut session = agent.start("Loop test", cancel).await?;
         let err = session.run_until_yield(10).await.unwrap_err();
+        let msg = err.to_string();
         assert!(
-            err.to_string().contains("Loop breaker triggered"),
+            msg.contains("Loop breaker triggered"),
             "unexpected error: {err}"
         );
+        assert!(
+            msg.contains("got stuck repeating itself"),
+            "loop-break error should say the model repeated itself: {msg}"
+        );
+        assert!(
+            msg.contains("Try another model"),
+            "loop-break error should suggest another model: {msg}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_loop_breaker_repeated_state_hash_names_model_and_suggests_retry() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon_ws = ws.path().canonicalize()?;
+
+        // Identical unparseable outputs produce the same retry prompt, so the
+        // next_user_delta hash repeats. This is the one-shot summary failure mode.
+        let stuck = GenerationResult {
+            text: "not-json-from-stuck-model".into(),
+            stop_reason: StopReason::EndOfTurn,
+            prompt_tokens: 12,
+            generated_tokens: 6,
+        };
+        let scripted = vec![stuck.clone(), stuck];
+
+        let (handle, _worker) = InferenceHandle::spawn(MockInferenceEngine::new(4096, scripted))?;
+        let mut agent = LocalSparkAgent::new(handle);
+        let cfg = evr_engine::EvrUniversalConfig {
+            model: "EVR-LUNI".into(),
+            ..Default::default()
+        };
+        agent.set_telemetry_config(cfg, canon_ws);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut session = agent
+            .start(
+                "Summarize the attached README excerpt in exactly 3 bullet points.",
+                cancel,
+            )
+            .await?;
+        let err = session.run_until_yield(10).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Loop breaker triggered"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            msg.contains("EVR-LUNI"),
+            "loop-break error must name the stuck model: {msg}"
+        );
+        assert!(
+            msg.contains("got stuck repeating itself"),
+            "loop-break error should say the model repeated itself: {msg}"
+        );
+        assert!(
+            msg.contains("model problem"),
+            "loop-break error should frame this as a model problem: {msg}"
+        );
+        assert!(
+            msg.contains("Try another model"),
+            "loop-break error should suggest another model: {msg}"
+        );
+        assert!(
+            msg.contains("repeated session state hash"),
+            "loop-break error should still include the repeated state hash: {msg}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_oneshot_completed_label_does_not_claim_answer_correctness() {
+        assert_eq!(format_oneshot_completed("2"), "[Completed]: 2");
+        assert!(!format_oneshot_completed("2").contains("[Success]"));
+    }
+
+    #[test]
+    fn test_oneshot_session_log_records_failure() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon_ws = ws.path().canonicalize()?;
+        let cfg = evr_engine::EvrUniversalConfig {
+            session_id: "session-2026-12-30-deadbeef".into(),
+            model: "EVR-LUNI".into(),
+            trace_id: "deadbeef0123456789abcdef01234567".into(),
+            auth_token: None,
+            ..Default::default()
+        };
+
+        let mut store = open_oneshot_session_store(&cfg, &canon_ws)
+            .ok_or_else(|| anyhow!("one-shot session store should open"))?;
+        persist_oneshot_record(
+            &mut store,
+            &cfg,
+            "user",
+            "Summarize the attached README excerpt in exactly 3 bullet points.",
+            None,
+        );
+        persist_oneshot_record(
+            &mut store,
+            &cfg,
+            "assistant",
+            "[Failed] Loop breaker triggered: model 'EVR-LUNI' got stuck repeating itself",
+            None,
+        );
+
+        let raw = std::fs::read_to_string(store.file_path())?;
+        assert!(raw.contains("EVR-LUNI"));
+        assert!(raw.contains("got stuck repeating itself"));
+        assert!(store.file_path().is_file());
+        assert_eq!(
+            store.file_path().parent(),
+            Some(store.session_dir()),
+            "one-shot log should live in the resolved session directory"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_oneshot_session_log_records_early_setup_failure() -> Result<()> {
+        let ws = tempfile::tempdir()?;
+        let canon_ws = ws.path().canonicalize()?;
+        let cfg = evr_engine::EvrUniversalConfig {
+            session_id: "session-2026-12-30-earlyfail".into(),
+            model: "evr-qwen".into(),
+            trace_id: "earlyfail0123456789abcdef01234567".into(),
+            auth_token: None,
+            ..Default::default()
+        };
+
+        let mut store = open_oneshot_session_store(&cfg, &canon_ws);
+        persist_oneshot_record(
+            store.as_mut().expect("one-shot session store should open"),
+            &cfg,
+            "user",
+            "Summarize the attached README excerpt in exactly 3 bullet points.",
+            None,
+        );
+        let err = anyhow!("Failed to reset inference engine");
+        record_oneshot_failure(&mut store, &cfg, &err, None);
+
+        let path = store
+            .as_ref()
+            .expect("store remains open after recording failure")
+            .file_path()
+            .to_path_buf();
+        let raw = std::fs::read_to_string(path)?;
+        assert!(raw.contains("Summarize the attached README excerpt"));
+        assert!(raw.contains("[Failed] Failed to reset inference engine"));
         Ok(())
     }
 
