@@ -1,43 +1,27 @@
-# End User License Agreement (EULA) — Draft v1.0
+# local-spark-agent — End User Terms for Owner-Controlled Software
 
-> **DRAFT FOR ATTORNEY REVIEW — NOT LEGAL ADVICE.**  
-> Replace bracketed `[PLACEHOLDERS]` and have qualified Minnesota counsel review before publishing or distributing software.
+**REVIEW DRAFT v2 | January 2, 2027 | NOT IN EFFECT.** This is a proposed document for qualified legal review, not an accepted agreement, final license, registration, or representation of compliance. Do not publish it as operative terms or rely on it until the unresolved fields are completed and approved.
 
-**Effective Date:** `[DATE]`  
-**Licensor:** `[TITAN OMEGA SYSTEMS, INC. / Owner Legal Name]`, Minnesota, United States ("**Licensor**")  
-**Covered Software:** EVR-Universe (`evrd`), NOVA (`NOVA-SWIFT`, `NOVA-RUNTIME`), Nova-Claw, and associated commercial tools or services distributed by Licensor (collectively, the "**Software**").
+Project: local-spark-agent. Repository classification: verified account-owned nonfork repository; code rights separately unverified. Existing license files: LICENSE. Repository ownership is not proof of ownership of every component.
 
----
+## 1. Licensor, scope and assent
+Legal licensor/operator: [TO BE VERIFIED]. Version/build and proprietary components specifically covered: [VERIFY]. Effective date: [PENDING APPROVAL]. Applicable territory and law: [COUNSEL REVIEW]. Any final end-user terms must be provided conspicuously with an appropriate, auditable assent process before distribution where required. Downloading this review draft or using an existing release does not constitute acceptance of it.
 
-## 1. Acceptance & Open-Source Precedence
-By installing, copying, or using the Software, you agree to this EULA. Where any component of the Software is distributed under an open-source license (including **Apache License 2.0** for open-source repositories, **MIT** for `fastText`, or **AGPL-3.0-only** for isolated external `OpenNN` sidecars), that component's open-source license governs your use of that component and takes precedence over any conflicting term in this EULA.
+## 2. Existing licenses and third-party rights
+Existing repository LICENSE, COPYING, NOTICE, attribution, contributor and third-party model/data/media licenses remain unchanged and govern their respective materials. Nothing in this proposed document removes rights granted by those licenses, asserts ownership of third-party code, relicenses a fork, alters a public-source license, invalidates prior grants, or adds restrictions forbidden by upstream license conditions. Identify owner-controlled original components and dependencies independently. Verify copyright and distribution rights before offering any proprietary license; absence of a license is not permission to reuse.
 
-## 2. License Grant (Commercial / Proprietary Modules)
-Subject to your compliance with this EULA and any applicable subscription or commercial agreement, Licensor grants you a limited, non-exclusive, non-transferable, revocable license to install and run proprietary modules of the Software on hardware you own or control for your internal personal or business use.
+## 3. Proposed scope for proprietary components only
+Once rights and scope are verified, specify permitted installation, internal personal/business use, seats/devices, term, source access, redistribution, commercial rights, updates, support, fees and termination in a separate explicit grant or order. Do not assume a subscription, ownership transfer, exclusive rights, royalty obligation or automatic renewal. Any restrictions must be compatible with existing rights and applicable law; preserve nonwaivable rights. No purchase, charge or external commitment may be made by an automated agent without authorized approval.
 
-## 3. Restrictions
-Except as permitted by applicable open-source licenses or mandatory law, you may not:
-- Sublicense, resell, or redistribute proprietary modules without written authorization;
-- Bypass authentication, capability boundaries, sandboxing (`AEGIS` / `Spark`), or usage/spend controls;
-- Use the Software to violate applicable law, infringe intellectual property, or generate fraudulent certifications or deceptive impersonations (including unauthorized voice cloning of third parties without consent).
+## 4. Responsible use and security
+Users remain responsible for authorized access, lawful content, actual tool permissions and third-party credentials; no unauthorized access, unlawful infringement, deception or impersonation. Software outputs may be incomplete or incorrect; independent verification is necessary before consequential use. A model proposal does not authorize an action. Do not characterize any unverified security, privacy, validation, certification or performance as guaranteed.
 
-## 4. Third-Party Models, APIs & External Services
-The Software is local-first infrastructure and does **not** bundle, broker, or grant licenses to third-party AI model weights or external cloud APIs (such as OpenAI, Anthropic, Google Gemini, OpenRouter, xAI, or Squarespace). You are solely responsible for obtaining valid credentials, complying with third-party terms and model licenses, and paying any third-party API fees.
+## 5. Local data and integrations
+Document actual local/cloud processing, permissions, opt-in telemetry, retention, data deletion and external providers in a verified privacy notice. Users retain their rights in their inputs and outputs to the extent permitted by applicable law and third-party terms; this draft asserts no blanket rights to train on or resell user content. Do not require undisclosed external transmission. Third-party model/API, content and platform terms remain separate; review them before use.
 
-## 5. High-Stakes, Medical & Emergency Library Disclaimer
-The Software may include offline reference databases (such as the Emergency Library) and AI-generated outputs. **AI outputs and offline reference entries are for informational purposes only and do NOT constitute medical, legal, financial, or emergency-response advice.** Always consult qualified professionals and emergency services in life-threatening or regulated situations.
+## 6. Warranty, support, liability and termination
+Final agreement must accurately state support obligations, applicable warranty terms, refund/cancellation policy if any, and lawful limitations of liability. Do not assert blanket disclaimers of nonwaivable consumer protections, punitive remedies, automatic venue consent, or termination of upstream license rights. Address security updates, export/access consequences, and proper data return/deletion where applicable. Disputes, governing law, indemnity and transfer provisions require counsel review, not assumed boilerplate.
 
-## 6. Voice Cloning & Biometric Consent
-If you use local voice-cloning or voice-style transfer features, you represent and warrant that you own or have explicit, verifiable consent from every individual whose voice sample is used.
-
-## 7. Disclaimer of Warranties
-THE SOFTWARE IS PROVIDED **"AS IS"** AND **"AS AVAILABLE"**, WITHOUT WARRANTIES OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, ACCURACY, OR NON-INFRINGEMENT.
-
-## 8. Limitation of Liability
-TO THE MAXIMUM EXTENT PERMITTED BY LAW, LICENSOR SHALL NOT BE LIABLE FOR INDIRECT, INCIDENTAL, SPECIAL, CONSEQUENTIAL, OR PUNITIVE DAMAGES, OR LOSS OF DATA, PROFITS, OR HARDWARE, ARISING OUT OF OR RELATED TO USE OF THE SOFTWARE. LICENSOR'S AGGREGATE LIABILITY SHALL NOT EXCEED THE GREATER OF `$100 USD` OR THE FEES PAID BY YOU TO LICENSOR IN THE TWELVE (12) MONTHS PRECEDING THE CLAIM.
-
-## 9. Governing Law & Disputes
-This EULA is governed by the laws of the **State of Minnesota, United States**, without regard to conflict-of-law principles. Venue lies in state or federal courts located in `[COUNTY, MINNESOTA]`.
-
-## 10. Contact
-Legal inquiries: `[legal@yourdomain.com]` | `[Mailing Address, Minnesota, USA]`
+## 7. Release checklist
+Confirm licensor and entity status, ownership/third-party license inventory, applicable release terms, any purchase consent, privacy disclosures, rights in generated media, compliance notices and user-facing assent evidence. Adopt only after review. No alteration of existing LICENSE or NOTICE files is intended.
+Reference for upstream license preservation: https://www.apache.org/licenses/LICENSE-2.0.html ; https://www.gnu.org/licenses/agpl-3.0.html
